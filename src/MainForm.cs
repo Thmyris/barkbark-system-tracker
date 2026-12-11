@@ -476,7 +476,7 @@ namespace BarkBarkTracker
 
         // ---- devices ----
 
-        void ScanDevicesAsync()
+        internal void ScanDevicesAsync()
         {
             if (scanBusy) { scanAgain = true; return; }
             scanBusy = true;

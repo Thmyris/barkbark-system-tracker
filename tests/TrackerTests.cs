@@ -78,6 +78,7 @@ static class TrackerTests
             Step("device scan", TestDeviceScan);
             Step("sensors", TestSensors);
             Step("device events", TestDeviceEvents);
+            Step("logitech", TestLogitech);
             Step("pages", TestPages);
             Step("small window", TestSmallWindow);
             Step("updates", TestUpdates);
@@ -199,6 +200,69 @@ static class TrackerTests
         Check("events", "battery card lists the devices with a battery", bat != null && bat.Meters.Count == 2, bat != null ? bat.Meters.Count + " meters" : "no card");
         // back to the real devices
         Ui(delegate { form.OnDevices(Devices.Scan()); });
+    }
+
+    static LogiDevice Logi(int index, string name, int? battery, params string[] parents)
+    {
+        return new LogiDevice { Index = index, Name = name, Type = "Mouse", Battery = battery, Parents = new List<string>(parents), Path = "test" };
+    }
+
+    static void TestLogitech()
+    {
+        Check("logitech", "voltage curve", Logitech.VoltagePercent(4200) == 100 && Logitech.VoltagePercent(3400) == 0 &&
+              Logitech.VoltagePercent(3859) == 60, Logitech.VoltagePercent(3859) + " % at 3859 mV");
+
+        // the merge, with made-up devices
+        Device receiver = new Device { Key = @"USB\VID_046D&PID_C53F\TEST", Kind = "USB", Name = "USB Receiver", Where = "Port 3 on Hub", Type = "Input (HID)" };
+        Device keyboard = new Device { Key = "BT:Test Keys", Kind = "Bluetooth", Name = "Test Keys", Battery = null, Where = "Bluetooth",
+                                       Detail = @"BTHLE\DEV_D6EC6648DF71\B&1&0&D6EC6648DF71" };
+        List<Device> windows = new List<Device> { receiver, keyboard };
+        List<LogiDevice> logi = new List<LogiDevice>
+        {
+            Logi(1, "Test Mouse", 77, @"USB\VID_046D&PID_C53F&MI_02\X", @"usb\vid_046d&pid_c53f\test"),
+            Logi(0xFF, "Test Keys", 55, @"BTHLEDEVICE\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&02046D_PID&B367_D6EC6648DF71\C", @"BTHLE\DEV_D6EC6648DF71\B&1&0&D6EC6648DF71"),
+            Logi(2, "Orphan", 10, @"USB\VID_046D&PID_C548&MI_02\Y", @"USB\VID_046D&PID_C548\GONE"),
+        };
+        List<Device> merged = Logitech.Merge(windows, logi);
+        Device mouse = merged.Find(delegate(Device d) { return d.Kind == "Wireless"; });
+        Check("logitech", "a device behind a receiver gets its own row", mouse != null && mouse.Name == "Test Mouse" && mouse.Battery == 77 &&
+              mouse.Where == "via USB Receiver, Port 3 on Hub", mouse != null ? mouse.Where : "none");
+        Check("logitech", "no row for a receiver that is gone", merged.Count == 3, merged.Count + " rows");
+        Device keys = merged.Find(delegate(Device d) { return d.Key == "BT:Test Keys"; });
+        Check("logitech", "a Bluetooth device gets its battery on its own row", keys != null && keys.Battery == 55, "");
+        Check("logitech", "the Windows list is left as it was", keyboard.Battery == null && windows.Count == 2, "");
+
+        // silent devices stay, greyed out; a log line when one stops answering
+        Ui(delegate
+        {
+            form.OnDevices(windows);
+            typeof(MainForm).GetField("windowsDevices", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).SetValue(form, windows);
+            form.OnLogitech(logi);
+            form.OnLogitech(new List<LogiDevice>());
+        });
+        Device silent = Ui(delegate { return form.CurrentDevices.Find(delegate(Device d) { return d.Kind == "Wireless"; }); });
+        Check("logitech", "a device that stops answering stays, not connected", silent != null && !silent.Connected && silent.Where.EndsWith("not answering") &&
+              silent.Battery == 77, silent != null ? silent.Where : "gone");
+        Check("logitech", "not answering is logged", Ui(delegate { return LogText(); }).Contains("Not answering|Test Mouse"), "");
+
+        // the real devices, Logitech ones included, for the pictures
+        MainForm.ScanLogitech = Logitech.Scan;
+        Stopwatch sw = Stopwatch.StartNew();
+        int scans = Ui(delegate { return form.LogiScans; });
+        Ui(delegate
+        {
+            typeof(MainForm).GetField("logi", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).SetValue(form, new List<LogiDevice>());
+            form.ScanDevicesAsync();
+            form.ScanLogitechAsync();
+        });
+        WaitFor(delegate { return Ui(delegate { return form.LogiScans > scans; }); }, 10000);
+        string found = Ui(delegate
+        {
+            List<string> n = new List<string>();
+            foreach (Device d in form.CurrentDevices) if (d.Kind == "Wireless") n.Add(d.Name + " " + d.Battery + "%");
+            return string.Join(", ", n.ToArray());
+        });
+        Check("logitech", "real scan finishes", Ui(delegate { return form.LogiScans > scans; }), sw.ElapsedMilliseconds + " ms; wireless: " + (found.Length > 0 ? found : "none"));
     }
 
     static string LogText()
