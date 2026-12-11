@@ -1,0 +1,977 @@
+// The window: a header (uptime, admin state, Help), four pages (Overview, Sensors, Devices, Log).
+// Sensors arrive once a second from the Sensors thread; the device list is scanned every few
+// seconds and at once when Windows says a device came or went.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+using BarkBark;
+
+namespace BarkBarkTracker
+{
+    public sealed class MainForm : Form
+    {
+        // ---- for the tests ----
+        internal static bool TestMode;                    // no update check, no device timer
+        internal static Func<List<Device>> ScanDevices = Devices.Scan;
+
+        readonly DateTime started = DateTime.Now;
+        readonly bool admin = Native.IsAdmin();
+        readonly bool pawnIo = File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PawnIO", "PawnIOLib.dll"));
+
+        Sensors sensors;
+        Snapshot last;
+        List<Device> devices = new List<Device>();
+        bool devicesScanned, scanBusy, scanAgain;
+        readonly Dictionary<string, DateTime> connectedAt = new Dictionary<string, DateTime>();
+
+        // histories for the graphs, by card key
+        readonly History cpuLoad = new History(), ramUsed = new History(), netDown = new History(), netUp = new History();
+        readonly Dictionary<string, History> gpuLoad = new Dictionary<string, History>();
+
+        readonly Header header;
+        readonly TabBar tabs;
+        readonly Panel overviewPage;
+        internal readonly Dashboard Dash;
+        internal readonly DataGridView SensorGrid, DeviceGrid, LogGrid;
+        readonly Control[] pages;
+        readonly Timer deviceTimer = new Timer(), devChangeTimer = new Timer(), clockTimer = new Timer(), updateTimer = new Timer();
+        readonly ContextMenuStrip helpMenu = new ContextMenuStrip();
+        ToolStripMenuItem updateItem;
+
+        public MainForm()
+        {
+            using (Graphics g = CreateGraphics()) Theme.Scale = g.DpiX / 96f;
+            Text = App.Name;
+            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            BackColor = Theme.Back;
+            ForeColor = Theme.Text;
+            Font = Theme.Ui(9.5f);
+            AutoScaleMode = AutoScaleMode.None;
+            MinimumSize = new Size(Theme.Px(760), Theme.Px(520));
+            StartPosition = FormStartPosition.Manual;
+            RestoreBounds_();
+
+            header = new Header(this) { Dock = DockStyle.Top, Height = Theme.Px(64) };
+            tabs = new TabBar { Dock = DockStyle.Top, Height = Theme.Px(40) };
+            tabs.Items.AddRange(new[] { "Overview", "Sensors", "Devices", "Log" });
+
+            Dash = new Dashboard { Location = Point.Empty };
+            overviewPage = new DoubleBufferedPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.Back };
+            overviewPage.Controls.Add(Dash);
+            overviewPage.Resize += delegate { FitDashboard(); };
+
+            SensorGrid = MakeGrid(new[] { "Sensor", "Type", "Value", "Min", "Max" }, new[] { 46, 16, 14, 12, 12 });
+            DeviceGrid = MakeGrid(new[] { "Device", "Type", "Plugged into / via", "Battery", "Since" }, new[] { 30, 12, 27, 12, 19 });
+            LogGrid = MakeGrid(new[] { "Time", "What", "Device", "Where" }, new[] { 14, 18, 36, 32 });
+            DeviceGrid.CellPainting += PaintBatteryCell;
+            DeviceGrid.ShowCellToolTips = true;
+
+            pages = new Control[] { overviewPage, Wrap(SensorGrid), Wrap(DeviceGrid), Wrap(LogGrid) };
+            foreach (Control p in pages) { p.Visible = false; Controls.Add(p); }
+            Controls.Add(tabs);
+            Controls.Add(header);
+            tabs.Changed += ShowPage;
+            string tab = Settings.Get("tab");
+            int ti = tab != null ? tabs.Items.IndexOf(tab) : 0;
+            tabs.Selected = ti >= 0 ? ti : 0;
+            ShowPage();
+
+            BuildHelpMenu();
+            BuildOverview();
+
+            deviceTimer.Interval = 5000;
+            deviceTimer.Tick += delegate { ScanDevicesAsync(); };
+            devChangeTimer.Interval = 700;
+            devChangeTimer.Tick += delegate { devChangeTimer.Stop(); ScanDevicesAsync(); };
+            clockTimer.Interval = 1000;
+            clockTimer.Tick += delegate { header.Invalidate(); };
+            clockTimer.Start();
+
+            AddLog("Started", App.Name + " v" + App.Version, admin ? "Running as administrator" : "Not running as administrator");
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Theme.DarkTitleBar(Handle);
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            sensors = new Sensors();
+            sensors.Updated += delegate(Snapshot s) { Post(delegate { OnSnapshot(s); }); };
+            sensors.Failed += delegate(Exception ex) { Post(delegate { AddLog("Error", "Sensors could not start", ex.Message); }); };
+            sensors.Start();
+            foreach (Control p in pages) DarkScrollBars(p);
+            ScanDevicesAsync();
+            if (!TestMode)
+            {
+                deviceTimer.Start();
+                updateTimer.Interval = 15 * 1000;   // the first look a little after starting, then hourly
+                updateTimer.Tick += delegate { updateTimer.Interval = 60 * 60 * 1000; AutoCheckForUpdate(); };
+                updateTimer.Start();
+            }
+        }
+
+        void Post(MethodInvoker m)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try { BeginInvoke(m); } catch (InvalidOperationException) { }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            SaveBounds();
+            base.OnFormClosing(e);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            deviceTimer.Stop();
+            clockTimer.Stop();
+            updateTimer.Stop();
+            if (sensors != null) sensors.Dispose();
+            base.OnFormClosed(e);
+        }
+
+        // Windows says a device arrived or left: scan soon (several messages come at once).
+        protected override void WndProc(ref Message m)
+        {
+            const int WM_DEVICECHANGE = 0x219;
+            if (m.Msg == WM_DEVICECHANGE) { devChangeTimer.Stop(); devChangeTimer.Start(); }
+            if (m.Msg == WM_SHOW_RUNNING && m.WParam == (IntPtr)WM_SHOW_RUNNING_KEY)
+            {
+                if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                Activate();   // the user started a second copy: bring this one up instead
+            }
+            base.WndProc(ref m);
+        }
+
+        // ---- a second copy shows the first ----
+        const int WM_SHOW_RUNNING = 0x8000 + 0x51, WM_SHOW_RUNNING_KEY = 0x5B5B;
+        [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+
+        public static void ShowRunningCopy()
+        {
+            int me = Process.GetCurrentProcess().Id;
+            foreach (Process p in Process.GetProcessesByName(Process.GetCurrentProcess().ProcessName))
+                if (p.Id != me && p.MainWindowHandle != IntPtr.Zero)
+                    PostMessage(p.MainWindowHandle, WM_SHOW_RUNNING, (IntPtr)WM_SHOW_RUNNING_KEY, IntPtr.Zero);
+        }
+
+        // ---- pages ----
+
+        void ShowPage()
+        {
+            for (int i = 0; i < pages.Length; i++) pages[i].Visible = i == tabs.Selected;
+            pages[tabs.Selected].BringToFront();
+            Settings.Set("tab", tabs.Items[tabs.Selected]);
+            if (tabs.Selected == 0) FitDashboard();
+            if (tabs.Selected == 1) FillSensors();
+            DarkScrollBars(pages[tabs.Selected]);
+        }
+
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+        static extern int SetWindowTheme(IntPtr hwnd, string app, string idList);
+
+        // Windows 10 draws scroll bars dark for windows given its dark Explorer theme.
+        static void DarkScrollBars(Control c)
+        {
+            if (c.IsHandleCreated && (c is ScrollableControl || c is ScrollBar || c is DataGridView)) SetWindowTheme(c.Handle, "DarkMode_Explorer", null);
+            foreach (Control k in c.Controls) DarkScrollBars(k);
+        }
+
+        void FitDashboard()
+        {
+            int w = overviewPage.ClientSize.Width;
+            if (w > 0 && Dash.Width != w) Dash.Width = w;
+            // a vertical scroll bar appearing narrows the client: fit again
+            if (overviewPage.ClientSize.Width != Dash.Width && overviewPage.ClientSize.Width > 0) Dash.Width = overviewPage.ClientSize.Width;
+        }
+
+        static Control Wrap(DataGridView grid)
+        {
+            Panel p = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Back, Padding = new Padding(Theme.Px(14), Theme.Px(8), Theme.Px(14), Theme.Px(14)) };
+            p.Controls.Add(grid);
+            return p;
+        }
+
+        static DataGridView MakeGrid(string[] cols, int[] weights)
+        {
+            DataGridView g = new DoubleBufferedGrid
+            {
+                Dock = DockStyle.Fill, ReadOnly = true, AllowUserToAddRows = false, AllowUserToDeleteRows = false,
+                AllowUserToResizeRows = false, RowHeadersVisible = false, BorderStyle = BorderStyle.None,
+                SelectionMode = DataGridViewSelectionMode.FullRowSelect, MultiSelect = false,
+                BackgroundColor = Theme.Back, GridColor = Theme.Line, CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal,
+                ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None, EnableHeadersVisualStyles = false,
+                AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill, ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing,
+                ColumnHeadersHeight = Theme.Px(32), StandardTab = true
+            };
+            g.RowTemplate.Height = Theme.Px(28);
+            g.DefaultCellStyle.BackColor = Theme.Card;
+            g.DefaultCellStyle.ForeColor = Theme.Text;
+            g.DefaultCellStyle.SelectionBackColor = Theme.CardHover;
+            g.DefaultCellStyle.SelectionForeColor = Theme.Text;
+            g.DefaultCellStyle.Padding = new Padding(Theme.Px(6), 0, Theme.Px(6), 0);
+            g.ColumnHeadersDefaultCellStyle.BackColor = Theme.Bar;
+            g.ColumnHeadersDefaultCellStyle.ForeColor = Theme.SubText;
+            g.ColumnHeadersDefaultCellStyle.SelectionBackColor = Theme.Bar;
+            g.ColumnHeadersDefaultCellStyle.Font = Theme.Ui(9f, FontStyle.Bold);
+            g.ColumnHeadersDefaultCellStyle.Padding = new Padding(Theme.Px(6), 0, Theme.Px(6), 0);
+            for (int i = 0; i < cols.Length; i++)
+            {
+                DataGridViewTextBoxColumn c = new DataGridViewTextBoxColumn { HeaderText = cols[i], FillWeight = weights[i], SortMode = DataGridViewColumnSortMode.NotSortable };
+                g.Columns.Add(c);
+            }
+            return g;
+        }
+
+        // ---- overview ----
+
+        Card cpuCard, ramCard, netCard, diskCard, batteryCard;
+        readonly List<Card> gpuCards = new List<Card>();
+
+        void BuildOverview()
+        {
+            cpuCard = new Card { Key = "cpu", Title = "CPU", Accent = Theme.Cpu, Graph = cpuLoad, Big = "–", BigNote = "load" };
+            ramCard = new Card { Key = "ram", Title = "Memory", Accent = Theme.Ram, Graph = ramUsed, Big = "–", BigNote = "used" };
+            netCard = new Card { Key = "net", Title = "Network", Subtitle = "All adapters", Accent = Theme.Net, Graph = netDown, Graph2 = netUp, Graph2Color = Theme.Cpu, GraphScale = 0, Big = "–", BigNote = "down" };
+            diskCard = new Card { Key = "disk", Title = "Disks", Accent = Theme.Disk };
+            batteryCard = new Card { Key = "battery", Title = "Batteries", Subtitle = "Peripherals", Accent = Theme.Good, Empty = "Looking for devices..." };
+            LayoutCards();
+        }
+
+        void LayoutCards()
+        {
+            List<Card> list = new List<Card> { cpuCard };
+            list.AddRange(gpuCards);
+            list.Add(ramCard);
+            list.Add(batteryCard);
+            list.Add(netCard);
+            if (diskCard.Meters.Count > 0 || diskCard.Facts.Count > 0) list.Add(diskCard);
+            Dash.SetCards(list);
+            FitDashboard();
+        }
+
+        internal Snapshot LastSnapshot { get { return last; } }
+
+        internal void OnSnapshot(Snapshot s)
+        {
+            last = s;
+            bool relayout = false;
+
+            // CPU
+            cpuLoad.Add(s.CpuLoad);
+            cpuCard.Subtitle = s.CpuName;
+            cpuCard.Big = Fmt.Pct(s.CpuLoad);
+            cpuCard.BigColor = Theme.LoadColor(s.CpuLoad, Theme.Text);
+            cpuCard.Facts.Clear();
+            cpuCard.Facts.Add(new Fact("Temperature", s.CpuTemp.HasValue ? Fmt.Temp(s.CpuTemp) : (!admin ? "needs admin" : !pawnIo ? "needs PawnIO" : "–"), Theme.TempColor(s.CpuTemp)));
+            cpuCard.Facts.Add(new Fact("Clock", Fmt.Mhz(s.CpuClock), Theme.Text));
+            cpuCard.Facts.Add(new Fact("Power", Fmt.Watts(s.CpuPower), Theme.Text));
+
+            // GPUs: one card each
+            if (gpuCards.Count != s.Gpus.Count) { gpuCards.Clear(); relayout = true; }
+            for (int i = 0; i < s.Gpus.Count; i++)
+            {
+                GpuFigures gf = s.Gpus[i];
+                if (gpuCards.Count <= i)
+                {
+                    History h;
+                    if (!gpuLoad.TryGetValue(gf.Name, out h)) gpuLoad[gf.Name] = h = new History();
+                    gpuCards.Add(new Card { Key = "gpu" + i, Title = "GPU", Accent = Theme.Gpu, Graph = h, BigNote = "load" });
+                }
+                Card c = gpuCards[i];
+                c.Title = s.Gpus.Count > 1 ? (gf.Discrete ? "GPU" : "Integrated GPU") : "GPU";
+                c.Subtitle = gf.Name;
+                c.Graph.Add(gf.Load);
+                c.Big = Fmt.Pct(gf.Load);
+                c.BigColor = Theme.LoadColor(gf.Load, Theme.Text);
+                c.Facts.Clear();
+                c.Facts.Add(new Fact("Temperature", Fmt.Temp(gf.Temp), Theme.TempColor(gf.Temp)));
+                if (gf.HotSpot.HasValue) c.Facts.Add(new Fact("Hot spot", Fmt.Temp(gf.HotSpot), Theme.TempColor(gf.HotSpot - 10)));
+                if (gf.MemTemp.HasValue) c.Facts.Add(new Fact("Memory temp", Fmt.Temp(gf.MemTemp), Theme.TempColor(gf.MemTemp - 10)));
+                c.Facts.Add(new Fact("Clock", Fmt.Mhz(gf.Clock), Theme.Text));
+                c.Facts.Add(new Fact("Power", Fmt.Watts(gf.Power), Theme.Text));
+                if (gf.Fan.HasValue) c.Facts.Add(new Fact("Fan", Fmt.Rpm(gf.Fan) + (gf.FanPercent.HasValue ? " · " + Fmt.Pct(gf.FanPercent) : ""), Theme.Text));
+                c.Meters.Clear();
+                if (gf.VramUsedMb.HasValue && gf.VramTotalMb.HasValue && gf.VramTotalMb.Value > 0)
+                    c.Meters.Add(new Meter("Video memory", gf.VramUsedMb.Value / gf.VramTotalMb.Value,
+                                           Fmt.Mb(gf.VramUsedMb) + " / " + Fmt.Mb(gf.VramTotalMb), Theme.Gpu));
+            }
+
+            // Memory
+            float? ramPct = s.RamUsedGb.HasValue && s.RamTotalGb.HasValue && s.RamTotalGb.Value > 0 ? s.RamUsedGb / s.RamTotalGb * 100 : null;
+            ramUsed.Add(ramPct);
+            ramCard.Big = Fmt.Pct(ramPct);
+            ramCard.BigColor = Theme.LoadColor(ramPct, Theme.Text);
+            ramCard.Subtitle = s.RamTotalGb.HasValue ? Math.Round(s.RamTotalGb.Value) + " GB installed" : "";
+            ramCard.Facts.Clear();
+            ramCard.Facts.Add(new Fact("In use", Fmt.Gb(s.RamUsedGb), Theme.Text));
+            ramCard.Facts.Add(new Fact("Free", Fmt.Gb(s.RamTotalGb - s.RamUsedGb), Theme.Text));
+
+            // Network
+            netDown.Add(s.NetDownBps);
+            netUp.Add(s.NetUpBps);
+            netCard.Big = Fmt.Rate(s.NetDownBps);
+            netCard.Facts.Clear();
+            netCard.Facts.Add(new Fact("Download", Fmt.Rate(s.NetDownBps), Theme.Net));
+            netCard.Facts.Add(new Fact("Upload", Fmt.Rate(s.NetUpBps), Theme.Cpu));
+
+            // Disks
+            int before = diskCard.Meters.Count;
+            diskCard.Meters.Clear();
+            diskCard.Subtitle = s.Disks.Count > 0 ? "" : "";
+            foreach (DiskFigures d in s.Disks)
+            {
+                string text = (d.Temp.HasValue ? Fmt.Temp(d.Temp) : "") + (d.UsedPercent.HasValue ? (d.Temp.HasValue ? " · " : "") + Fmt.Pct(d.UsedPercent) + " full" : "");
+                diskCard.Meters.Add(new Meter(d.Name, d.UsedPercent.HasValue ? d.UsedPercent / 100f : null, text.Length > 0 ? text : "–",
+                                              d.Temp.HasValue && d.Temp.Value >= 60 ? Theme.Warn : Theme.Disk));
+            }
+            if ((before == 0) != (diskCard.Meters.Count == 0)) relayout = true;
+
+            if (relayout) LayoutCards(); else { Dash.Relayout(); Dash.Invalidate(); }
+            header.ReadMs = sensors != null ? sensors.LastUpdateMs : 0;
+            if (tabs.Selected == 1) FillSensors();
+        }
+
+        // ---- sensors page ----
+
+        string sensorShape = "";
+        readonly Dictionary<string, DataGridViewRow> sensorRows = new Dictionary<string, DataGridViewRow>();
+        static readonly string[] TypeOrder = { "Temperature", "Load", "Clock", "Power", "Fan", "Control", "Voltage", "Current", "Level", "SmallData", "Data", "Throughput" };
+
+        static int TypeRank(string t)
+        {
+            int i = Array.IndexOf(TypeOrder, t);
+            return i >= 0 ? i : TypeOrder.Length;
+        }
+
+        static string TypeName(string t)
+        {
+            switch (t)
+            {
+                case "Load": return "Usage";
+                case "Control": return "Fan speed";
+                case "SmallData": case "Data": return "Memory";
+                case "Throughput": return "Rate";
+                default: return t;
+            }
+        }
+
+        internal void FillSensors()
+        {
+            if (last == null) return;
+            List<KeyValuePair<HardwareValues, List<SensorValue>>> groups = new List<KeyValuePair<HardwareValues, List<SensorValue>>>();
+            System.Text.StringBuilder shape = new System.Text.StringBuilder();
+            foreach (HardwareValues h in last.Hardware)
+            {
+                List<SensorValue> list = new List<SensorValue>(h.All());
+                if (list.Count == 0) continue;
+                list.Sort(delegate(SensorValue a, SensorValue b)
+                {
+                    int r = TypeRank(a.Type).CompareTo(TypeRank(b.Type));
+                    return r != 0 ? r : NaturalCompare(a.Name, b.Name);
+                });
+                groups.Add(new KeyValuePair<HardwareValues, List<SensorValue>>(h, list));
+                shape.Append(h.Id).Append('|');
+                foreach (SensorValue s in list) shape.Append(s.Id).Append(',');
+            }
+            if (shape.ToString() != sensorShape)
+            {
+                sensorShape = shape.ToString();
+                int first = SensorGrid.FirstDisplayedScrollingRowIndex;
+                SensorGrid.Rows.Clear();
+                sensorRows.Clear();
+                foreach (KeyValuePair<HardwareValues, List<SensorValue>> g in groups)
+                {
+                    int hi = SensorGrid.Rows.Add(g.Key.Name, "", "", "", "");
+                    StyleGroupRow(SensorGrid.Rows[hi], AccentOf(g.Key.Kind));
+                    foreach (SensorValue s in g.Value)
+                    {
+                        int ri = SensorGrid.Rows.Add(s.Name, TypeName(s.Type), "", "", "");
+                        sensorRows[s.Id] = SensorGrid.Rows[ri];
+                    }
+                }
+                if (first >= 0 && first < SensorGrid.Rows.Count) SensorGrid.FirstDisplayedScrollingRowIndex = first;
+            }
+            foreach (KeyValuePair<HardwareValues, List<SensorValue>> g in groups)
+                foreach (SensorValue s in g.Value)
+                {
+                    DataGridViewRow row;
+                    if (!sensorRows.TryGetValue(s.Id, out row)) continue;
+                    SetCell(row.Cells[2], Fmt.Sensor(s.Type, s.Value));
+                    SetCell(row.Cells[3], Fmt.Sensor(s.Type, s.Min));
+                    SetCell(row.Cells[4], Fmt.Sensor(s.Type, s.Max));
+                    if (s.Type == "Temperature") row.Cells[2].Style.ForeColor = Theme.TempColor(s.Value);
+                }
+        }
+
+        static void SetCell(DataGridViewCell c, string v)
+        {
+            if (!(c.Value is string) || (string)c.Value != v) c.Value = v;
+        }
+
+        static Color AccentOf(string kind)
+        {
+            if (kind == "Cpu") return Theme.Cpu;
+            if (kind.StartsWith("Gpu")) return Theme.Gpu;
+            if (kind == "Memory") return Theme.Ram;
+            if (kind == "Network") return Theme.Net;
+            if (kind == "Storage") return Theme.Disk;
+            return Theme.Text;
+        }
+
+        static void StyleGroupRow(DataGridViewRow r, Color accent)
+        {
+            r.DefaultCellStyle.BackColor = Theme.Bar;
+            r.DefaultCellStyle.SelectionBackColor = Theme.Bar;
+            r.DefaultCellStyle.ForeColor = accent;
+            r.DefaultCellStyle.SelectionForeColor = accent;
+            r.DefaultCellStyle.Font = Theme.Ui(9.5f, FontStyle.Bold);
+            r.Height = Theme.Px(32);
+            r.Tag = "group";
+        }
+
+        // "Core #2" before "Core #10"
+        static int NaturalCompare(string a, string b)
+        {
+            int i = 0, j = 0;
+            while (i < a.Length && j < b.Length)
+            {
+                if (char.IsDigit(a[i]) && char.IsDigit(b[j]))
+                {
+                    int si = i, sj = j;
+                    while (i < a.Length && char.IsDigit(a[i])) i++;
+                    while (j < b.Length && char.IsDigit(b[j])) j++;
+                    long x, y;
+                    long.TryParse(a.Substring(si, Math.Min(18, i - si)), out x);
+                    long.TryParse(b.Substring(sj, Math.Min(18, j - sj)), out y);
+                    if (x != y) return x.CompareTo(y);
+                }
+                else
+                {
+                    int c = char.ToLowerInvariant(a[i]).CompareTo(char.ToLowerInvariant(b[j]));
+                    if (c != 0) return c;
+                    i++; j++;
+                }
+            }
+            return (a.Length - i).CompareTo(b.Length - j);
+        }
+
+        // ---- devices ----
+
+        void ScanDevicesAsync()
+        {
+            if (scanBusy) { scanAgain = true; return; }
+            scanBusy = true;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<Device> list = null;
+                try { list = ScanDevices(); }
+                catch (Exception ex) { Log.Write(ex); }
+                Post(delegate
+                {
+                    scanBusy = false;
+                    if (list != null) OnDevices(list);
+                    if (scanAgain) { scanAgain = false; ScanDevicesAsync(); }
+                });
+            });
+        }
+
+        internal List<Device> CurrentDevices { get { return devices; } }
+
+        internal void OnDevices(List<Device> now)
+        {
+            Dictionary<string, Device> old = new Dictionary<string, Device>();
+            foreach (Device d in devices) old[d.Key] = d;
+            Dictionary<string, Device> fresh = new Dictionary<string, Device>();
+            foreach (Device d in now) fresh[d.Key] = d;
+
+            foreach (Device d in now)
+            {
+                Device o;
+                bool had = old.TryGetValue(d.Key, out o);
+                if (d.Kind == "Bluetooth")
+                {
+                    // Windows keeps no "connected at" for Bluetooth: the tracker notes it when it sees it.
+                    bool wasConnected = had && o.Connected;
+                    if (d.Connected && !wasConnected) connectedAt[d.Key] = devicesScanned ? DateTime.Now : started;
+                    if (!d.Connected) connectedAt.Remove(d.Key);
+                    DateTime at;
+                    d.Since = connectedAt.TryGetValue(d.Key, out at) ? at : (DateTime?)null;
+                    if (devicesScanned && had && d.Connected != o.Connected)
+                        AddLog(d.Connected ? "Connected" : "Disconnected", d.Name, "Bluetooth");
+                }
+                else if (devicesScanned && !had)
+                    AddLog(d.Kind == "Monitor" ? "Monitor on" : "Plugged in", d.Name, d.Where);
+                if (devicesScanned && had && d.Battery.HasValue && o.Battery.HasValue && d.Battery.Value <= 15 && o.Battery.Value > 15)
+                    AddLog("Battery low", d.Name, d.Battery.Value + " %");
+            }
+            if (devicesScanned)
+                foreach (Device o in devices)
+                    if (!fresh.ContainsKey(o.Key))
+                        AddLog(o.Kind == "Monitor" ? "Monitor off" : o.Kind == "Bluetooth" ? "Removed" : "Unplugged", o.Name, o.Where);
+            devices = now;
+            devicesScanned = true;
+            FillDevices();
+            FillBatteries();
+        }
+
+        void FillBatteries()
+        {
+            batteryCard.Meters.Clear();
+            List<Device> withBattery = devices.FindAll(delegate(Device d) { return d.Battery.HasValue; });
+            withBattery.Sort(delegate(Device a, Device b)
+            {
+                if (a.Connected != b.Connected) return a.Connected ? -1 : 1;
+                return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+            });
+            foreach (Device d in withBattery)
+            {
+                Meter m = new Meter(d.Name + (d.Connected ? "" : "  (last seen)"), d.Battery.Value / 100f, d.Battery.Value + " %", Theme.BatteryColor(d.Battery));
+                m.Dim = !d.Connected;
+                batteryCard.Meters.Add(m);
+            }
+            batteryCard.Empty = "No device reports its battery to Windows.";
+            Dash.Relayout();
+            Dash.Invalidate();
+        }
+
+        static readonly string[] KindOrder = { "USB", "Bluetooth", "Monitor" };
+        static readonly string[] KindTitle = { "USB", "Bluetooth", "Monitors" };
+
+        void FillDevices()
+        {
+            int first = DeviceGrid.FirstDisplayedScrollingRowIndex;
+            string selected = DeviceGrid.CurrentRow != null ? DeviceGrid.CurrentRow.Tag as string : null;
+            DeviceGrid.Rows.Clear();
+            for (int k = 0; k < KindOrder.Length; k++)
+            {
+                List<Device> list = devices.FindAll(delegate(Device d) { return d.Kind == KindOrder[k]; });
+                if (list.Count == 0) continue;
+                list.Sort(delegate(Device a, Device b)
+                {
+                    if (a.Connected != b.Connected) return a.Connected ? -1 : 1;
+                    int r = string.Compare(a.Where, b.Where, StringComparison.OrdinalIgnoreCase);
+                    return r != 0 && a.Kind == "USB" ? r : string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+                });
+                int connected = list.FindAll(delegate(Device d) { return d.Connected; }).Count;
+                string title = KindTitle[k] + "  ·  " + (connected == list.Count ? list.Count.ToString() : connected + " connected, " + (list.Count - connected) + " paired");
+                int gi = DeviceGrid.Rows.Add(title, "", "", "", "");
+                StyleGroupRow(DeviceGrid.Rows[gi], k == 0 ? Theme.Cpu : k == 1 ? Theme.Ram : Theme.Gpu);
+                foreach (Device d in list)
+                {
+                    string since = d.Since.HasValue ? Fmt.When(d.Since) + "  ·  " + Fmt.Span(DateTime.Now - d.Since.Value) : (d.Connected ? "" : "–");
+                    if (d.Kind == "Bluetooth" && d.Connected && d.Since.HasValue && d.Since.Value == started) since = "before " + Fmt.When(started);
+                    int ri = DeviceGrid.Rows.Add(d.Name, d.Type, d.Where, d.Battery.HasValue ? d.Battery.Value + " %" : "", since);
+                    DataGridViewRow row = DeviceGrid.Rows[ri];
+                    row.Tag = d.Key;
+                    if (!d.Connected) row.DefaultCellStyle.ForeColor = row.DefaultCellStyle.SelectionForeColor = Theme.Dim;
+                    row.Cells[0].ToolTipText = d.Detail;
+                    row.Cells[3].Tag = d;
+                    if (selected != null && d.Key == selected) row.Selected = true;
+                }
+            }
+            if (first >= 0 && first < DeviceGrid.Rows.Count) DeviceGrid.FirstDisplayedScrollingRowIndex = first;
+        }
+
+        // A small bar under the battery figure.
+        void PaintBatteryCell(object sender, DataGridViewCellPaintingEventArgs e)
+        {
+            if (e.RowIndex < 0 || e.ColumnIndex != 3) return;
+            Device d = DeviceGrid.Rows[e.RowIndex].Cells[3].Tag as Device;
+            if (d == null || !d.Battery.HasValue) return;
+            e.PaintBackground(e.CellBounds, (e.State & DataGridViewElementStates.Selected) != 0);
+            Rectangle r = e.CellBounds;
+            int pad = Theme.Px(8), bw = Math.Min(Theme.Px(46), r.Width - Theme.Px(60));
+            Color c = d.Connected ? Theme.BatteryColor(d.Battery) : Theme.Dim;
+            if (bw > Theme.Px(14))
+            {
+                Rectangle track = new Rectangle(r.X + pad, r.Y + (r.Height - Theme.Px(8)) / 2, bw, Theme.Px(8));
+                using (SolidBrush b = new SolidBrush(Theme.Track)) e.Graphics.FillRectangle(b, track);
+                using (SolidBrush b = new SolidBrush(c)) e.Graphics.FillRectangle(b, track.X, track.Y, Math.Max(1, track.Width * d.Battery.Value / 100), track.Height);
+            }
+            Rectangle tr = new Rectangle(r.X + pad + (bw > Theme.Px(14) ? bw + Theme.Px(8) : 0), r.Y, r.Width, r.Height);
+            TextRenderer.DrawText(e.Graphics, d.Battery.Value + " %", e.CellStyle.Font ?? DeviceGrid.Font, tr, c, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            e.Handled = true;
+        }
+
+        // ---- log ----
+
+        internal void AddLog(string what, string device, string where)
+        {
+            LogGrid.Rows.Insert(0, DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture), what, device, where);
+            Color c = what == "Unplugged" || what == "Disconnected" || what == "Removed" || what == "Error" ? Theme.Warn :
+                      what == "Battery low" ? Theme.Bad : what == "Plugged in" || what == "Connected" ? Theme.Good : Theme.Text;
+            LogGrid.Rows[0].Cells[1].Style.ForeColor = c;
+            while (LogGrid.Rows.Count > 2000) LogGrid.Rows.RemoveAt(LogGrid.Rows.Count - 1);
+        }
+
+        // ---- header, uptime ----
+
+        internal static DateTime BootTime { get { return DateTime.Now - TimeSpan.FromMilliseconds(Native.GetTickCount64()); } }
+
+        sealed class Header : Control
+        {
+            readonly MainForm form;
+            readonly Font title = Theme.Ui(13f, FontStyle.Bold), small = Theme.Ui(9f), smallBold = Theme.Ui(9f, FontStyle.Bold);
+            public long ReadMs;
+            Rectangle helpBox, adminBox;
+            bool hotHelp;
+
+            public Header(MainForm f)
+            {
+                form = f;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+                BackColor = Theme.Bar;
+                Cursor = Cursors.Default;
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                g.Clear(BackColor);
+                int pad = Theme.Px(16);
+                TextRenderer.DrawText(g, App.Name, title, new Point(pad, Theme.Px(10)), Theme.Text, TextFormatFlags.NoPrefix);
+                DateTime boot = BootTime;
+                string up = "PC up " + Fmt.Span(DateTime.Now - boot) + "  ·  since " + Fmt.When(boot);
+                TextRenderer.DrawText(g, up, small, new Point(pad, Theme.Px(36)), Theme.SubText, TextFormatFlags.NoPrefix);
+
+                // right side: Help, then the admin state
+                string help = "Help ▾";
+                Size hs = TextRenderer.MeasureText(g, help, smallBold);
+                helpBox = new Rectangle(Width - pad - hs.Width - Theme.Px(12), (Height - Theme.Px(28)) / 2, hs.Width + Theme.Px(12), Theme.Px(28));
+                if (hotHelp) using (SolidBrush b = new SolidBrush(Theme.CardHover)) g.FillRectangle(b, helpBox);
+                TextRenderer.DrawText(g, help, smallBold, helpBox, Theme.Text, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+
+                string state = form.admin ? "Administrator" : "Not administrator: no CPU temps, fans or disks";
+                Color sc = form.admin ? Theme.Good : Theme.Warn;
+                Size ss = TextRenderer.MeasureText(g, state, smallBold);
+                int sx = helpBox.X - Theme.Px(18) - ss.Width;
+                adminBox = new Rectangle(sx, Theme.Px(12), ss.Width, ss.Height);
+                using (SolidBrush b = new SolidBrush(sc)) g.FillEllipse(b, sx - Theme.Px(14), Theme.Px(12) + ss.Height / 2 - Theme.Px(4), Theme.Px(8), Theme.Px(8));
+                TextRenderer.DrawText(g, state, smallBold, new Point(sx, Theme.Px(12)), sc, TextFormatFlags.NoPrefix);
+                string tracking = "Tracking " + Fmt.Span(DateTime.Now - form.started) + (ReadMs > 0 ? "  ·  read in " + ReadMs + " ms" : "");
+                Size ts = TextRenderer.MeasureText(g, tracking, small);
+                TextRenderer.DrawText(g, tracking, small, new Point(helpBox.X - Theme.Px(18) - ts.Width, Theme.Px(36)), Theme.Dim, TextFormatFlags.NoPrefix);
+                using (Pen p = new Pen(Theme.Line)) g.DrawLine(p, 0, Height - 1, Width, Height - 1);
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                bool hot = helpBox.Contains(e.Location);
+                if (hot != hotHelp) { hotHelp = hot; Cursor = hot ? Cursors.Hand : Cursors.Default; Invalidate(); }
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                if (hotHelp) { hotHelp = false; Cursor = Cursors.Default; Invalidate(); }
+            }
+
+            protected override void OnMouseClick(MouseEventArgs e)
+            {
+                if (helpBox.Contains(e.Location)) form.helpMenu.Show(this, new Point(helpBox.Right - form.helpMenu.Width, helpBox.Bottom));
+            }
+        }
+
+        // ---- help menu ----
+
+        void BuildHelpMenu()
+        {
+            helpMenu.Renderer = new ToolStripProfessionalRenderer(new DarkColors());
+            helpMenu.BackColor = Theme.Card;
+            helpMenu.ForeColor = Theme.Text;
+            helpMenu.Font = Theme.Ui(9.5f);
+            updateItem = new ToolStripMenuItem("Check for updates", null, delegate
+            {
+                if (pendingRelease != null) AskAndUpdate(pendingRelease); else CheckForUpdate(true);
+            });
+            helpMenu.Items.Add(updateItem);
+            helpMenu.Items.Add(new ToolStripMenuItem("Open data folder", null, delegate
+            {
+                Directory.CreateDirectory(App.DataDir);
+                Process.Start("explorer.exe", "\"" + App.DataDir + "\"");
+            }));
+            helpMenu.Items.Add(new ToolStripSeparator());
+            helpMenu.Items.Add(new ToolStripMenuItem("About", null, delegate
+            {
+                Tell(App.Name + " v" + App.Version + "\n\nSensors: LibreHardwareMonitorLib (MPL 2.0).\nCPU temperatures need administrator rights and the PawnIO driver.");
+            }));
+            foreach (ToolStripItem i in helpMenu.Items) i.ForeColor = Theme.Text;
+        }
+
+        sealed class DarkColors : ProfessionalColorTable
+        {
+            public override Color ToolStripDropDownBackground { get { return Theme.Card; } }
+            public override Color MenuItemSelected { get { return Theme.CardHover; } }
+            public override Color MenuItemBorder { get { return Theme.Line; } }
+            public override Color MenuBorder { get { return Theme.Line; } }
+            public override Color ImageMarginGradientBegin { get { return Theme.Card; } }
+            public override Color ImageMarginGradientMiddle { get { return Theme.Card; } }
+            public override Color ImageMarginGradientEnd { get { return Theme.Card; } }
+            public override Color SeparatorDark { get { return Theme.Line; } }
+            public override Color SeparatorLight { get { return Theme.Card; } }
+        }
+
+        // ---- updates (Updater has the GitHub side) ----
+        // A little after starting, then at most once a day, the app looks for a newer release and
+        // shows the offer as a dialog. "Check for updates" looks at once. Tests answer through hooks.
+
+        internal static Func<Updater.Release, string> AskUpdate = null;   // null: the update dialog
+        internal static Action<string> Tell = delegate(string text) { MessageBox.Show(text, App.Name, MessageBoxButtons.OK, MessageBoxIcon.Information); };
+        internal static Func<string, bool> Confirm = delegate(string text)
+        {
+            return MessageBox.Show(text, App.Name, MessageBoxButtons.OKCancel, MessageBoxIcon.Information) == DialogResult.OK;
+        };
+        internal static Action<string> RunHelper = Updater.LaunchHelper;
+        internal static Action<string> OpenPage = delegate(string url) { Process.Start(url); };
+        internal static string UpdateAppDir = Application.StartupPath;
+        internal static bool RelaunchAfterUpdate = true, HelperVisible = true;
+        Updater.Release pendingRelease;
+        bool updateBusy;
+
+        void AutoCheckForUpdate()
+        {
+            if (Updater.InSourceTree(UpdateAppDir) || Settings.Get("update.auto") == "off") return;
+            long lastCheck;
+            if (long.TryParse(Settings.Get("update.checked"), NumberStyles.Integer, CultureInfo.InvariantCulture, out lastCheck) &&
+                DateTime.UtcNow.Ticks - lastCheck >= 0 && DateTime.UtcNow.Ticks - lastCheck < Updater.CheckEvery.Ticks) return;
+            CheckForUpdate(false);
+        }
+
+        internal void CheckForUpdate(bool manual)
+        {
+            if (updateBusy)
+            {
+                if (manual) Tell("Already checking for an update.");
+                return;
+            }
+            if (manual && Updater.InSourceTree(UpdateAppDir))
+            {
+                Tell("This copy runs from its source folder. Update it with git pull and build.ps1.");
+                return;
+            }
+            updateBusy = true;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                Updater.Release r = null;
+                Exception error = null;
+                try { r = Updater.FetchLatest(); }
+                catch (Exception ex) { error = ex; }
+                Post(delegate { CheckDone(r, error, manual); });
+            });
+        }
+
+        void CheckDone(Updater.Release r, Exception error, bool manual)
+        {
+            updateBusy = false;
+            if (error != null)
+            {
+                if (manual) Tell("Could not check for updates:\n" + error.Message);
+                else Log.Write(error);
+                return;
+            }
+            if (r == null)
+            {
+                if (manual) Tell("No release has been published yet.");
+                return;
+            }
+            Settings.Set("update.checked", DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture));
+            if (!Updater.IsNewer(r.Tag, App.Version))
+            {
+                if (manual) Tell("You have the latest version (" + App.Version + ")." + (r.Notes.Length > 0 ? "\n\nWhat's new in " + App.Version + ":\n" + r.Notes : ""));
+                return;
+            }
+            if (!manual && Settings.Get("update.skipped") == r.Tag) return;
+            pendingRelease = r;
+            updateItem.Text = "Update to version " + r.Version;
+            AskAndUpdate(r);
+        }
+
+        internal void AskAndUpdate(Updater.Release r)
+        {
+            string choice = AskUpdate != null ? AskUpdate(r) : AskWithDialog(r);
+            if (choice == "later") return;
+            pendingRelease = null;
+            updateItem.Text = "Check for updates";
+            if (choice == "skip") Settings.Set("update.skipped", r.Tag);
+            else if (choice == "update") StartUpdate(r);
+        }
+
+        string AskWithDialog(Updater.Release r)
+        {
+            using (UpdateDialog d = new UpdateDialog(r, Settings.Get("update.auto") != "off"))
+            {
+                d.Icon = Icon;
+                d.ShowDialog(this);
+                Settings.Set("update.auto", d.AutoCheck ? "on" : "off");
+                return d.Choice;
+            }
+        }
+
+        // An installed copy downloads and runs the installer. A portable copy is a folder of files
+        // (the exe and its libraries), which the suite's helper cannot swap yet: it opens the
+        // release page for the new zip.
+        void StartUpdate(Updater.Release r)
+        {
+            if (!Updater.Installed(UpdateAppDir))
+            {
+                Tell("This is a portable copy. The release page opens: download " + Updater.PortableAsset + " and unzip it over this folder.");
+                OpenPage(r.PageUrl);
+                return;
+            }
+            Updater.Asset a = r.Find(Updater.SetupAsset);
+            if (a == null) { Tell("Version " + r.Version + " has no " + Updater.SetupAsset + " to download."); return; }
+            updateBusy = true;
+            string folder = Updater.UpdateFolder;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                MethodInvoker done;
+                try
+                {
+                    if (Directory.Exists(folder)) Directory.Delete(folder, true);
+                    string path = Updater.Download(a, folder, null);
+                    done = delegate { InstallUpdate(r, folder, path); };
+                }
+                catch (Exception ex)
+                {
+                    done = delegate { updateBusy = false; Tell("Could not download version " + r.Version + ":\n" + ex.Message); };
+                }
+                Post(done);
+            });
+        }
+
+        void InstallUpdate(Updater.Release r, string folder, string setup)
+        {
+            updateBusy = false;
+            if (!Confirm("Version " + r.Version + " is downloaded.\n\nThe tracker will close, update itself and start again."))
+            {
+                try { Directory.Delete(folder, true); } catch (Exception) { }
+                return;
+            }
+            try
+            {
+                string script = Path.Combine(folder, "update.ps1");
+                File.WriteAllText(script, Updater.HelperScript(Process.GetCurrentProcess().Id, UpdateAppDir, setup, null, r.Version, RelaunchAfterUpdate, HelperVisible),
+                                  new System.Text.UTF8Encoding(true));
+                RunHelper(script);
+            }
+            catch (Exception ex)
+            {
+                Tell("Could not start the update:\n" + ex.Message);
+                return;
+            }
+            Close();
+        }
+
+        // ---- window position ----
+
+        void RestoreBounds_()
+        {
+            Rectangle work = Screen.PrimaryScreen.WorkingArea;
+            Size size = new Size(Math.Min(Theme.Px(1180), work.Width - 40), Math.Min(Theme.Px(780), work.Height - 40));
+            Rectangle r = new Rectangle(work.X + (work.Width - size.Width) / 2, work.Y + (work.Height - size.Height) / 2, size.Width, size.Height);
+            string s = Settings.Get("window");
+            bool max = false;
+            if (s != null)
+            {
+                string[] p = s.Split(',');
+                int x, y, w, h;
+                if (p.Length >= 4 && int.TryParse(p[0], out x) && int.TryParse(p[1], out y) && int.TryParse(p[2], out w) && int.TryParse(p[3], out h))
+                {
+                    Rectangle saved = new Rectangle(x, y, w, h);
+                    foreach (Screen sc in Screen.AllScreens)
+                        if (sc.WorkingArea.IntersectsWith(new Rectangle(x + 40, y + 10, Math.Max(1, w - 80), 30))) { r = saved; break; }
+                    max = p.Length >= 5 && p[4] == "1";
+                }
+            }
+            Bounds = r;
+            if (max) WindowState = FormWindowState.Maximized;
+        }
+
+        void SaveBounds()
+        {
+            Rectangle r = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+            Settings.Set("window", r.X + "," + r.Y + "," + r.Width + "," + r.Height + "," + (WindowState == FormWindowState.Maximized ? "1" : "0"));
+        }
+    }
+
+    // The page switcher under the header.
+    public sealed class TabBar : Control
+    {
+        public readonly List<string> Items = new List<string>();
+        public event Action Changed;
+        int selected, hot = -1;
+        readonly Font font = Theme.Ui(10f, FontStyle.Bold);
+        readonly List<Rectangle> boxes = new List<Rectangle>();
+
+        public TabBar()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = Theme.Back;
+        }
+
+        public int Selected
+        {
+            get { return selected; }
+            set { if (value != selected && value >= 0 && value < Items.Count) { selected = value; Invalidate(); if (Changed != null) Changed(); } }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(BackColor);
+            boxes.Clear();
+            int x = Theme.Px(10);
+            for (int i = 0; i < Items.Count; i++)
+            {
+                Size s = TextRenderer.MeasureText(g, Items[i], font);
+                Rectangle r = new Rectangle(x, 0, s.Width + Theme.Px(16), Height);
+                boxes.Add(r);
+                Color c = i == selected ? Theme.Text : i == hot ? Theme.Text : Theme.SubText;
+                TextRenderer.DrawText(g, Items[i], font, r, c, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                if (i == selected)
+                    using (SolidBrush b = new SolidBrush(Theme.Cpu)) g.FillRectangle(b, r.X + Theme.Px(8), r.Bottom - Theme.Px(3), r.Width - Theme.Px(16), Theme.Px(3));
+                x = r.Right + Theme.Px(4);
+            }
+        }
+
+        int HitTest(Point p)
+        {
+            for (int i = 0; i < boxes.Count; i++) if (boxes[i].Contains(p)) return i;
+            return -1;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int h = HitTest(e.Location);
+            if (h != hot) { hot = h; Cursor = h >= 0 ? Cursors.Hand : Cursors.Default; Invalidate(); }
+        }
+
+        protected override void OnMouseLeave(EventArgs e) { hot = -1; Invalidate(); }
+
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            int h = HitTest(e.Location);
+            if (h >= 0) Selected = h;
+        }
+    }
+
+    sealed class DoubleBufferedPanel : Panel
+    {
+        public DoubleBufferedPanel() { DoubleBuffered = true; }
+    }
+
+    sealed class DoubleBufferedGrid : DataGridView
+    {
+        public DoubleBufferedGrid() { DoubleBuffered = true; }
+    }
+}
