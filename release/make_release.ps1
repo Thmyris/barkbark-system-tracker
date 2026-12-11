@@ -65,7 +65,10 @@ if (-not $m.Success) { throw "CHANGELOG.md has no '## v$version' section for the
 $notes = Join-Path $out 'notes.md'
 Set-Content -Path $notes -Value $m.Groups[1].Value.Trim() -Encoding UTF8
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { 'The GitHub CLI (gh) is not installed: upload the two files to a new release yourself.'; return }
+# "release not found" on stderr is the expected answer: in PowerShell 5.1 with 'Stop' it would throw.
+$ErrorActionPreference = 'Continue'
 & gh release view $tag --repo $App.Repo *> $null
+$ErrorActionPreference = 'Stop'
 if ($LASTEXITCODE -eq 0) { throw "Release $tag already exists. Raise the version in $($App.VersionFile) (and add its CHANGELOG.md section) first." }
 # The release's tag goes on the commit GitHub has: it must be this one.
 $head = (& git -C $root rev-parse HEAD).Trim()
