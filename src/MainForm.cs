@@ -1,4 +1,4 @@
-// The window: a header (uptime, admin state, Help), four pages (Overview, Sensors, Devices, Log).
+// The window: a header (uptime, admin state, Help), five pages (Overview, Sensors, Devices, Apps, Log).
 // Sensors arrive once a second from the Sensors thread; the device list is scanned every few
 // seconds and at once when Windows says a device came or went.
 using System;
@@ -39,7 +39,7 @@ namespace BarkBarkTracker
         readonly TabBar tabs;
         readonly Panel overviewPage;
         internal readonly Dashboard Dash;
-        internal readonly DataGridView SensorGrid, DeviceGrid, LogGrid;
+        internal readonly DataGridView SensorGrid, DeviceGrid, AppGrid, LogGrid;
         readonly Control[] pages;
         readonly Timer deviceTimer = new Timer(), logiTimer = new Timer(), devChangeTimer = new Timer(), clockTimer = new Timer(), updateTimer = new Timer();
         readonly ContextMenuStrip helpMenu = new ContextMenuStrip(), optionsMenu = new ContextMenuStrip();
@@ -61,7 +61,7 @@ namespace BarkBarkTracker
 
             header = new Header(this) { Dock = DockStyle.Top, Height = Theme.Px(64) };
             tabs = new TabBar { Dock = DockStyle.Top, Height = Theme.Px(40) };
-            tabs.Items.AddRange(new[] { "Overview", "Sensors", "Devices", "Log" });
+            tabs.Items.AddRange(new[] { "Overview", "Sensors", "Devices", "Apps", "Log" });
 
             Dash = new Dashboard { Location = Point.Empty };
             overviewPage = new DoubleBufferedPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.Back };
@@ -73,8 +73,11 @@ namespace BarkBarkTracker
             LogGrid = MakeGrid(new[] { "Time", "What", "Device", "Where" }, new[] { 14, 18, 36, 32 });
             DeviceGrid.CellPainting += PaintBatteryCell;
             DeviceGrid.ShowCellToolTips = true;
+            AppGrid = MakeGrid(new[] { "App", "Processes", "Download", "Upload", "Memory", "Received", "Sent" }, new[] { 30, 10, 12, 12, 12, 12, 12 });
+            foreach (DataGridViewColumn c in AppGrid.Columns) c.SortMode = DataGridViewColumnSortMode.Programmatic;   // the arrow; sorting is ours
+            AppGrid.ColumnHeaderMouseClick += delegate(object o, DataGridViewCellMouseEventArgs e) { SortApps(e.ColumnIndex); };
 
-            pages = new Control[] { overviewPage, Wrap(SensorGrid), Wrap(DeviceGrid), Wrap(LogGrid) };
+            pages = new Control[] { overviewPage, Wrap(SensorGrid), Wrap(DeviceGrid), Wrap(AppGrid), Wrap(LogGrid) };
             foreach (Control p in pages) { p.Visible = false; Controls.Add(p); }
             Controls.Add(tabs);
             Controls.Add(header);
@@ -117,6 +120,7 @@ namespace BarkBarkTracker
             ScanDevicesAsync();
             ScanLogitechAsync();
             LoadStartupState();
+            StartProcessMonitor();
             if (!TestMode)
             {
                 deviceTimer.Start();
@@ -145,6 +149,7 @@ namespace BarkBarkTracker
             clockTimer.Stop();
             updateTimer.Stop();
             if (sensors != null) sensors.Dispose();
+            if (processMonitor != null) processMonitor.Dispose();   // stops the network session
             base.OnFormClosed(e);
         }
 
@@ -182,6 +187,7 @@ namespace BarkBarkTracker
             Settings.Set("tab", tabs.Items[tabs.Selected]);
             if (tabs.Selected == 0) FitDashboard();
             if (tabs.Selected == 1) FillSensors();
+            if (tabs.Selected == 3) FillApps();
             DarkScrollBars(pages[tabs.Selected]);
         }
 
@@ -253,6 +259,8 @@ namespace BarkBarkTracker
             netCard = new Card { Key = "net", Title = "Network", Subtitle = "All adapters", Accent = Theme.Net, Graph = netDown, Graph2 = netUp, Graph2Color = Theme.Cpu, GraphScale = 0, Big = "–", BigNote = "down" };
             diskCard = new Card { Key = "disk", Title = "Disks", Accent = Theme.Disk };
             batteryCard = new Card { Key = "battery", Title = "Batteries", Subtitle = "Peripherals", Accent = Theme.Good, Empty = "Looking for devices..." };
+            netAppsCard = new Card { Key = "netapps", Title = "Network by app", Subtitle = "Right now", Accent = Theme.Net, Empty = "Starting..." };
+            memAppsCard = new Card { Key = "memapps", Title = "Memory by app", Subtitle = "Largest", Accent = Theme.Ram, Empty = "Starting..." };
             LayoutCards();
         }
 
@@ -263,6 +271,8 @@ namespace BarkBarkTracker
             list.Add(ramCard);
             list.Add(batteryCard);
             list.Add(netCard);
+            list.Add(netAppsCard);
+            list.Add(memAppsCard);
             if (diskCard.Meters.Count > 0 || diskCard.Facts.Count > 0) list.Add(diskCard);
             Dash.SetCards(list);
             FitDashboard();
@@ -495,6 +505,163 @@ namespace BarkBarkTracker
                     if (scanAgain) { scanAgain = false; ScanDevicesAsync(); }
                 });
             });
+        }
+
+        // ---- apps: network and memory per app, bandwidth alerts ----
+
+        // tests: no real error box
+        internal static Action<BandwidthAlert> ShowAlert = ShowErrorBox;
+        internal static Func<AlertsDialog, IWin32Window, DialogResult> ShowAlertsDialog = delegate(AlertsDialog d, IWin32Window owner) { return d.ShowDialog(owner); };
+        internal readonly BandwidthAlerts Alerts = new BandwidthAlerts();
+        ProcessMonitor processMonitor;
+        ProcessSnapshot lastApps;
+        int appSort = -1;            // column; -1: by network, then memory
+        bool appSortAsc;
+        Card netAppsCard, memAppsCard;
+
+        internal ProcessSnapshot LastApps { get { return lastApps; } }
+
+        void StartProcessMonitor()
+        {
+            processMonitor = new ProcessMonitor();
+            processMonitor.Updated += delegate(ProcessSnapshot s) { Post(delegate { OnApps(s); }); };
+            processMonitor.Start();
+        }
+
+        internal void OnApps(ProcessSnapshot s)
+        {
+            lastApps = s;
+            if (tabs.Selected == 3) FillApps();
+            FillAppCards();
+            if (Alerts.On && s.NetworkAvailable)
+                foreach (BandwidthAlert a in Alerts.Check(s, DateTime.Now))
+                {
+                    AddLog("Bandwidth alert", a.App, (a.Upload ? "Upload " : "Download ") + Fmt.Rate(a.Bps));
+                    ShowAlert(a);
+                }
+        }
+
+        void FillAppCards()
+        {
+            if (netAppsCard == null || lastApps == null) return;
+            netAppsCard.Meters.Clear();
+            memAppsCard.Meters.Clear();
+            List<AppUsage> apps = new List<AppUsage>(lastApps.Apps);
+            if (lastApps.NetworkAvailable)
+            {
+                apps.Sort(delegate(AppUsage a, AppUsage b) { return b.NetBps.CompareTo(a.NetBps); });
+                float top = apps.Count > 0 ? Math.Max(apps[0].NetBps, 1) : 1;
+                for (int i = 0; i < apps.Count && i < 5 && apps[i].NetBps >= 1; i++)
+                    netAppsCard.Meters.Add(new Meter(apps[i].Name, apps[i].NetBps / top,
+                        "↓ " + Fmt.Rate(apps[i].DownBps) + "   ↑ " + Fmt.Rate(apps[i].UpBps), Theme.Net));
+                netAppsCard.Empty = "No app is using the network.";
+            }
+            else netAppsCard.Empty = "Per-app network use " + (lastApps.NetworkError.Length > 0 ? lastApps.NetworkError : "is not available") + ".";
+            apps.Sort(delegate(AppUsage a, AppUsage b) { return b.MemBytes.CompareTo(a.MemBytes); });
+            double total = last != null && last.RamTotalGb.HasValue ? last.RamTotalGb.Value * 1024.0 * 1024 * 1024 : 0;
+            for (int i = 0; i < apps.Count && i < 5; i++)
+                memAppsCard.Meters.Add(new Meter(apps[i].Name + (apps[i].Count > 1 ? "  ×" + apps[i].Count : ""),
+                    total > 0 ? (float)(apps[i].MemBytes / total) : (float?)null, Fmt.Bytes(apps[i].MemBytes), Theme.Ram));
+            Dash.Relayout();
+            Dash.Invalidate();
+        }
+
+        void SortApps(int column)
+        {
+            if (appSort == column) appSortAsc = !appSortAsc;
+            else { appSort = column; appSortAsc = column == 0; }   // names A-Z, figures largest first
+            FillApps();
+        }
+
+        internal void FillApps()
+        {
+            if (lastApps == null) return;
+            List<AppUsage> apps = new List<AppUsage>(lastApps.Apps);
+            int col = appSort;
+            bool asc = appSortAsc;
+            apps.Sort(delegate(AppUsage a, AppUsage b)
+            {
+                int r;
+                switch (col)
+                {
+                    case 0: r = string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase); break;
+                    case 1: r = a.Count.CompareTo(b.Count); break;
+                    case 2: r = a.DownBps.CompareTo(b.DownBps); break;
+                    case 3: r = a.UpBps.CompareTo(b.UpBps); break;
+                    case 4: r = a.MemBytes.CompareTo(b.MemBytes); break;
+                    case 5: r = a.TotalDown.CompareTo(b.TotalDown); break;
+                    case 6: r = a.TotalUp.CompareTo(b.TotalUp); break;
+                    default:
+                        r = a.NetBps.CompareTo(b.NetBps);
+                        if (r == 0) r = a.MemBytes.CompareTo(b.MemBytes);
+                        return -r;
+                }
+                if (r == 0) r = string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase) * (asc ? 1 : -1);
+                return asc ? r : -r;
+            });
+            for (int i = 0; i < AppGrid.Columns.Count; i++)
+                AppGrid.Columns[i].HeaderCell.SortGlyphDirection = i == col ? (asc ? SortOrder.Ascending : SortOrder.Descending) : SortOrder.None;
+
+            // rows are reused, so the scroll position and selection stay put
+            string selected = AppGrid.CurrentRow != null ? AppGrid.CurrentRow.Tag as string : null;
+            bool net = lastApps.NetworkAvailable;
+            while (AppGrid.Rows.Count > apps.Count) AppGrid.Rows.RemoveAt(AppGrid.Rows.Count - 1);
+            for (int i = 0; i < apps.Count; i++)
+            {
+                AppUsage a = apps[i];
+                object[] cells =
+                {
+                    a.Name, a.Count, net ? Fmt.Rate(a.DownBps) : "–", net ? Fmt.Rate(a.UpBps) : "–", Fmt.Bytes(a.MemBytes),
+                    net ? Fmt.Bytes(a.TotalDown) : "–", net ? Fmt.Bytes(a.TotalUp) : "–"
+                };
+                if (i >= AppGrid.Rows.Count) AppGrid.Rows.Add(cells);
+                DataGridViewRow row = AppGrid.Rows[i];
+                for (int c = 0; c < cells.Length; c++) if (!Equals(row.Cells[c].Value, cells[c])) row.Cells[c].Value = cells[c];
+                row.Tag = a.Name;
+                bool busy = net && a.NetBps >= 1024 * 1024;
+                Color fc = busy ? Theme.Net : Theme.Text;
+                if (row.DefaultCellStyle.ForeColor != fc) row.DefaultCellStyle.ForeColor = row.DefaultCellStyle.SelectionForeColor = fc;
+                if (selected != null && a.Name == selected && !row.Selected) row.Selected = true;
+            }
+        }
+
+        // Like a Windows error box: its icon and sound, on top, without stopping the tracker.
+        // One box per app at a time.
+        static readonly HashSet<string> openAlerts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern int MessageBoxW(IntPtr owner, string text, string caption, uint type);
+
+        static void ShowErrorBox(BandwidthAlert a)
+        {
+            lock (openAlerts) { if (!openAlerts.Add(a.App)) return; }
+            System.Threading.Thread t = new System.Threading.Thread(delegate()
+            {
+                try { MessageBoxW(IntPtr.Zero, a.Text, "Bandwidth alert - " + App.Name, 0x10 | 0x40000 | 0x10000); }   // error icon, topmost, foreground
+                finally { lock (openAlerts) openAlerts.Remove(a.App); }
+            }) { IsBackground = true, Name = "alert" };
+            t.SetApartmentState(System.Threading.ApartmentState.STA);
+            t.Start();
+        }
+
+        internal void EditAlerts()
+        {
+            using (AlertsDialog d = new AlertsDialog(Alerts))
+            {
+                if (ShowAlertsDialog(d, this) != DialogResult.OK) return;
+                d.ApplyTo(Alerts);
+                Alerts.Save();
+                AddLog("Settings", "Bandwidth alerts", AlertSummary());
+            }
+        }
+
+        string AlertSummary()
+        {
+            if (!Alerts.On) return "Off";
+            List<string> parts = new List<string>();
+            if (Alerts.DownMBps > 0) parts.Add("download over " + Alerts.DownMBps.ToString("0.#", CultureInfo.InvariantCulture) + " MB/s");
+            if (Alerts.UpMBps > 0) parts.Add("upload over " + Alerts.UpMBps.ToString("0.#", CultureInfo.InvariantCulture) + " MB/s");
+            return "Any app: " + string.Join(" or ", parts.ToArray()) + " for " + Alerts.Seconds + " s";
         }
 
         // ---- Logitech devices over HID++: every minute, and after a device change ----
@@ -776,6 +943,11 @@ namespace BarkBarkTracker
             optionsMenu.Items.Add(StartupItem);
             optionsMenu.ShowItemToolTips = true;
             StartupItem.ForeColor = Theme.Text;
+            ToolStripMenuItem alertsItem = new ToolStripMenuItem("Bandwidth alerts...", null, delegate { EditAlerts(); });
+            alertsItem.ToolTipText = "Warns you when any app uses more network than you set.";
+            alertsItem.ForeColor = Theme.Text;
+            optionsMenu.Items.Add(alertsItem);
+            Alerts.Load();
             BuildHelpMenu();
         }
 

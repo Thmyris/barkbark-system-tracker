@@ -89,6 +89,13 @@ namespace BarkBarkTracker
         public static string Watts(float? v) { return v.HasValue ? (v.Value < 10 ? v.Value.ToString("0.0", C) : Math.Round(v.Value).ToString(C)) + " W" : "–"; }
         public static string Rpm(float? v) { return v.HasValue ? Math.Round(v.Value).ToString(C) + " RPM" : "–"; }
         public static string Gb(float? v) { return v.HasValue ? v.Value.ToString("0.0", C) + " GB" : "–"; }
+        public static string Bytes(long b)
+        {
+            if (b >= 1L << 30) return (b / (double)(1L << 30)).ToString("0.0", C) + " GB";
+            if (b >= 1L << 20) return (b / (double)(1L << 20)).ToString("0", C) + " MB";
+            if (b >= 1L << 10) return (b / 1024.0).ToString("0", C) + " KB";
+            return b.ToString(C) + " B";
+        }
 
         public static string Mb(float? mb)
         {

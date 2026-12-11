@@ -1,0 +1,329 @@
+// Network and memory per app, once a second.
+//
+// Memory: one NtQuerySystemInformation(SystemProcessInformation) call lists every process with its
+// private working set, the figure Task Manager shows as "Memory".
+// Network: an ETW real-time session on the Microsoft-Windows-Kernel-Network provider, the source
+// Resource Monitor uses. Each TCP/UDP send or receive is an event whose payload starts with the
+// process id and the byte count. Starting the session needs administrator rights. Traffic to the
+// computer itself (127.x, ::1) is left out, so the totals match the network adapters.
+// Processes are grouped by exe name, like Task Manager groups an app's processes.
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace BarkBarkTracker
+{
+    public sealed class AppUsage
+    {
+        public string Name = "";              // exe name, "chrome.exe"
+        public int Count;                     // processes
+        public float DownBps, UpBps;          // this second
+        public long MemBytes;                 // private working set, all its processes
+        public long TotalDown, TotalUp;       // since the tracker started
+        public float NetBps { get { return DownBps + UpBps; } }
+    }
+
+    public sealed class ProcessSnapshot
+    {
+        public DateTime Time;
+        public List<AppUsage> Apps = new List<AppUsage>();
+        public bool NetworkAvailable;         // false: no admin rights (or the session failed)
+        public string NetworkError = "";
+    }
+
+    public sealed class ProcessMonitor : IDisposable
+    {
+        public event Action<ProcessSnapshot> Updated;   // on the monitor thread
+        public int IntervalMs = 1000;
+
+        readonly Thread thread;
+        volatile bool stop;
+        readonly AutoResetEvent wake = new AutoResetEvent(false);
+        NetTrace net;
+        readonly Dictionary<string, long[]> totals = new Dictionary<string, long[]>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<int, string> lastNames = new Dictionary<int, string>();   // for processes that ended this second
+
+        public ProcessMonitor()
+        {
+            thread = new Thread(Loop) { IsBackground = true, Name = "processes" };
+        }
+
+        public void Start() { thread.Start(); }
+
+        void Loop()
+        {
+            net = new NetTrace();
+            try { net.Start(); }
+            catch (Exception ex) { Log.Write("Network per app: " + ex.Message); }
+            DateTime last = DateTime.UtcNow;
+            while (!stop)
+            {
+                try
+                {
+                    double secs = Math.Max(0.2, (DateTime.UtcNow - last).TotalSeconds);
+                    last = DateTime.UtcNow;
+                    ProcessSnapshot s = Build(ProcessList.Read(), net.Take(), secs);
+                    s.NetworkAvailable = net.Running;
+                    s.NetworkError = net.Error;
+                    if (Updated != null && !stop) Updated(s);
+                }
+                catch (Exception ex) { Log.Write(ex); }
+                wake.WaitOne(IntervalMs);
+            }
+            net.Dispose();
+        }
+
+        // Groups processes and their traffic by exe name.
+        internal ProcessSnapshot Build(List<ProcInfo> procs, Dictionary<int, long[]> traffic, double secs)
+        {
+            ProcessSnapshot s = new ProcessSnapshot { Time = DateTime.Now };
+            Dictionary<string, AppUsage> byName = new Dictionary<string, AppUsage>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<int, string> names = new Dictionary<int, string>();
+            foreach (ProcInfo p in procs)
+            {
+                names[p.Pid] = p.Name;
+                AppUsage a = Get(byName, p.Name);
+                a.Count++;
+                a.MemBytes += p.PrivateBytes;
+            }
+            foreach (KeyValuePair<int, long[]> t in traffic)
+            {
+                string name;
+                if (!names.TryGetValue(t.Key, out name) && !lastNames.TryGetValue(t.Key, out name)) name = "Process " + t.Key;
+                AppUsage a = Get(byName, name);
+                a.DownBps += (float)(t.Value[0] / secs);
+                a.UpBps += (float)(t.Value[1] / secs);
+                long[] tot;
+                if (!totals.TryGetValue(name, out tot)) totals[name] = tot = new long[2];
+                tot[0] += t.Value[0];
+                tot[1] += t.Value[1];
+            }
+            foreach (AppUsage a in byName.Values)
+            {
+                long[] tot;
+                if (totals.TryGetValue(a.Name, out tot)) { a.TotalDown = tot[0]; a.TotalUp = tot[1]; }
+            }
+            lastNames.Clear();
+            foreach (KeyValuePair<int, string> kv in names) lastNames[kv.Key] = kv.Value;
+            s.Apps.AddRange(byName.Values);
+            return s;
+        }
+
+        static AppUsage Get(Dictionary<string, AppUsage> d, string name)
+        {
+            AppUsage a;
+            if (!d.TryGetValue(name, out a)) d[name] = a = new AppUsage { Name = name };
+            return a;
+        }
+
+        public void Dispose()
+        {
+            stop = true;
+            wake.Set();
+            if (thread.IsAlive) thread.Join(3000);
+        }
+    }
+
+    // ---- every process, with its private working set ----
+
+    public sealed class ProcInfo
+    {
+        public int Pid;
+        public string Name = "";
+        public long PrivateBytes;
+    }
+
+    public static class ProcessList
+    {
+        [DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int cls, IntPtr buf, int len, out int needed);
+        const int SystemProcessInformation = 5;
+        const int StatusInfoLengthMismatch = unchecked((int)0xC0000004);
+
+        public static List<ProcInfo> Read()
+        {
+            List<ProcInfo> list = new List<ProcInfo>();
+            int size = 1 << 20;
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                IntPtr buf = Marshal.AllocHGlobal(size);
+                try
+                {
+                    int needed;
+                    int st = NtQuerySystemInformation(SystemProcessInformation, buf, size, out needed);
+                    if (st == StatusInfoLengthMismatch) { size = Math.Max(size * 2, needed + (1 << 16)); continue; }
+                    if (st != 0) throw new InvalidOperationException("NtQuerySystemInformation failed: 0x" + st.ToString("X8"));
+                    // SYSTEM_PROCESS_INFORMATION, x64 offsets
+                    long p = buf.ToInt64();
+                    while (true)
+                    {
+                        IntPtr e = new IntPtr(p);
+                        int next = Marshal.ReadInt32(e, 0x00);
+                        long privateWs = Marshal.ReadInt64(e, 0x08);
+                        int nameLen = Marshal.ReadInt16(e, 0x38) & 0xFFFF;
+                        IntPtr namePtr = Marshal.ReadIntPtr(e, 0x40);
+                        int pid = (int)Marshal.ReadIntPtr(e, 0x50).ToInt64();
+                        string name = nameLen > 0 && namePtr != IntPtr.Zero ? Marshal.PtrToStringUni(namePtr, nameLen / 2) : pid == 0 ? "System Idle Process" : "System";
+                        if (pid != 0) list.Add(new ProcInfo { Pid = pid, Name = name, PrivateBytes = privateWs });
+                        if (next == 0) break;
+                        p += next;
+                    }
+                    return list;
+                }
+                finally { Marshal.FreeHGlobal(buf); }
+            }
+            return list;
+        }
+    }
+
+    // ---- bytes sent and received per process, from ETW ----
+
+    public sealed class NetTrace : IDisposable
+    {
+        public static string SessionName = "BBSystemTracker Network";
+        static readonly Guid KernelNetwork = new Guid("7DD42A49-5329-4832-8DFD-43D979153A88");
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern int StartTraceW(out ulong handle, string name, IntPtr props);
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern int ControlTraceW(ulong handle, string name, IntPtr props, int code);
+        [DllImport("advapi32.dll")] static extern int EnableTraceEx2(ulong handle, ref Guid provider, int control, byte level, ulong any, ulong all, int timeout, IntPtr parameters);
+        [DllImport("advapi32.dll")] static extern ulong OpenTraceW(IntPtr logfile);
+        [DllImport("advapi32.dll")] static extern int ProcessTrace(ulong[] handles, int count, IntPtr start, IntPtr end);
+        [DllImport("advapi32.dll")] static extern int CloseTrace(ulong handle);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        delegate void RecordCallback(IntPtr record);
+
+        const int PropsSize = 120, NameOffset = 120, PropsTotal = 120 + 2 * 256;
+        const int LogfileSize = 448;
+        const int ErrorAlreadyExists = 183, ErrorAccessDenied = 5;
+        const ulong InvalidHandle = ulong.MaxValue;
+
+        readonly object gate = new object();
+        Dictionary<int, long[]> counts = new Dictionary<int, long[]>();
+        ulong session, trace = InvalidHandle;
+        IntPtr logfile, loggerName;
+        RecordCallback callback;   // kept alive while ETW may call it
+        Thread pump;
+        public bool Running { get; private set; }
+        public string Error = "";
+
+        public void Start()
+        {
+            IntPtr props = Props();
+            try
+            {
+                int r = StartTraceW(out session, SessionName, props);
+                if (r == ErrorAlreadyExists)
+                {
+                    // left over from a copy that crashed: stop it, start again
+                    ControlTraceW(0, SessionName, Props(props), 1);
+                    r = StartTraceW(out session, SessionName, Props(props));
+                }
+                if (r == ErrorAccessDenied) { Error = "needs administrator"; return; }
+                if (r != 0) { Error = "could not start (error " + r + ")"; return; }
+            }
+            finally { Marshal.FreeHGlobal(props); }
+
+            Guid g = KernelNetwork;
+            int e = EnableTraceEx2(session, ref g, 1, 4, 0x30, 0, 0, IntPtr.Zero);   // IPv4 | IPv6, information level
+            if (e != 0) { Error = "could not listen (error " + e + ")"; StopSession(); return; }
+
+            callback = OnRecord;
+            loggerName = Marshal.StringToHGlobalUni(SessionName);
+            logfile = Marshal.AllocHGlobal(LogfileSize);
+            for (int i = 0; i < LogfileSize; i += 8) Marshal.WriteInt64(logfile, i, 0);
+            Marshal.WriteIntPtr(logfile, 8, loggerName);
+            Marshal.WriteInt32(logfile, 28, 0x00000100 | 0x10000000);   // real time, EVENT_RECORD callbacks
+            Marshal.WriteIntPtr(logfile, 424, Marshal.GetFunctionPointerForDelegate(callback));
+            trace = OpenTraceW(logfile);
+            if (trace == InvalidHandle) { Error = "could not open (error " + Marshal.GetLastWin32Error() + ")"; StopSession(); return; }
+            pump = new Thread(delegate() { ProcessTrace(new[] { trace }, 1, IntPtr.Zero, IntPtr.Zero); }) { IsBackground = true, Name = "etw network" };
+            pump.Start();
+            Running = true;
+        }
+
+        static IntPtr Props() { return Props(Marshal.AllocHGlobal(PropsTotal)); }
+
+        static IntPtr Props(IntPtr p)
+        {
+            for (int i = 0; i < PropsTotal; i += 4) Marshal.WriteInt32(p, i, 0);
+            Marshal.WriteInt32(p, 0, PropsTotal);          // Wnode.BufferSize
+            Marshal.WriteInt32(p, 40, 1);                  // Wnode.ClientContext: QPC time stamps
+            Marshal.WriteInt32(p, 44, 0x00020000);         // Wnode.Flags: WNODE_FLAG_TRACED_GUID
+            Marshal.WriteInt32(p, 48, 64);                 // BufferSize, KB
+            Marshal.WriteInt32(p, 64, 0x00000100);         // LogFileMode: EVENT_TRACE_REAL_TIME_MODE
+            Marshal.WriteInt32(p, 68, 1);                  // FlushTimer, s
+            Marshal.WriteInt32(p, 116, NameOffset);        // LoggerNameOffset
+            return p;
+        }
+
+        // Bytes per process since the last call: [received, sent].
+        public Dictionary<int, long[]> Take()
+        {
+            lock (gate)
+            {
+                Dictionary<int, long[]> c = counts;
+                counts = new Dictionary<int, long[]>();
+                return c;
+            }
+        }
+
+        // EVENT_RECORD (x64): EventHeader.EventDescriptor.Id at 40, UserDataLength at 86, UserData at 96.
+        internal void OnRecord(IntPtr record)
+        {
+            try
+            {
+                int id = Marshal.ReadInt16(record, 40) & 0xFFFF;
+                int len = Marshal.ReadInt16(record, 86) & 0xFFFF;
+                IntPtr data = Marshal.ReadIntPtr(record, 96);
+                bool send, v6;
+                if (!Kind(id, out send, out v6) || data == IntPtr.Zero || len < 8) return;
+                int pid = Marshal.ReadInt32(data, 0);
+                long size = Marshal.ReadInt32(data, 4) & 0xFFFFFFFFL;
+                if (Local(data, len, v6)) return;
+                lock (gate)
+                {
+                    long[] c;
+                    if (!counts.TryGetValue(pid, out c)) counts[pid] = c = new long[2];
+                    c[send ? 1 : 0] += size;
+                }
+            }
+            catch { }   // never let an exception reach ETW
+        }
+
+        // Kernel-Network event ids: TCP 10/11 (IPv4 send/receive), 26/27 (IPv6); UDP 42/43, 58/59.
+        static bool Kind(int id, out bool send, out bool v6)
+        {
+            send = id == 10 || id == 26 || id == 42 || id == 58;
+            v6 = id == 26 || id == 27 || id == 58 || id == 59;
+            return send || id == 11 || id == 27 || id == 43 || id == 59;
+        }
+
+        // Payload after pid and size: daddr, saddr (4 bytes each for IPv4, 16 for IPv6).
+        static bool Local(IntPtr data, int len, bool v6)
+        {
+            if (!v6) return len >= 16 && Marshal.ReadByte(data, 8) == 127 && Marshal.ReadByte(data, 12) == 127;
+            if (len < 40) return false;
+            for (int i = 0; i < 15; i++) if (Marshal.ReadByte(data, 8 + i) != 0) return false;
+            return Marshal.ReadByte(data, 23) == 1;   // ::1
+        }
+
+        void StopSession()
+        {
+            IntPtr props = Props();
+            try { ControlTraceW(session, null, props, 1); }   // EVENT_TRACE_CONTROL_STOP
+            finally { Marshal.FreeHGlobal(props); }
+            session = 0;
+        }
+
+        public void Dispose()
+        {
+            if (trace != InvalidHandle) { CloseTrace(trace); trace = InvalidHandle; }
+            if (session != 0) StopSession();
+            if (pump != null) pump.Join(2000);
+            Running = false;
+            if (logfile != IntPtr.Zero) { Marshal.FreeHGlobal(logfile); logfile = IntPtr.Zero; }
+            if (loggerName != IntPtr.Zero) { Marshal.FreeHGlobal(loggerName); loggerName = IntPtr.Zero; }
+        }
+    }
+}

@@ -6,6 +6,8 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.1)
 
+- **Apps page:** which apps use the network (download, upload, totals) and the most memory, sortable by any column, with the top five of each on the overview. Network per app needs administrator.
+- **Bandwidth alerts** (Options menu): an error box pops up when any app downloads or uploads more than your limit for a few seconds.
 - **CPU fan speed** on the overview (and the pump, if there is one), read from the board's fan chip.
 
 ## v0.1 (2026-12-12)

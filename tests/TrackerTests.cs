@@ -7,7 +7,9 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -80,6 +82,7 @@ static class TrackerTests
             Step("cpu fan", TestCpuFan);
             Step("device events", TestDeviceEvents);
             Step("logitech", TestLogitech);
+            Step("apps", TestApps);
             Step("pages", TestPages);
             Step("small window", TestSmallWindow);
             Step("updates", TestUpdates);
@@ -303,7 +306,7 @@ static class TrackerTests
     static void TestPages()
     {
         Ui(delegate { form.Size = new Size(1180, 780); });
-        string[] names = { "overview", "sensors", "devices", "log" };
+        string[] names = { "overview", "sensors", "devices", "apps-real", "log" };
         for (int i = 0; i < names.Length; i++)
         {
             int page = i;
@@ -402,6 +405,175 @@ static class TrackerTests
         Check("startup", "a failure says why and leaves it on", msg.StartsWith("Could not turn off") && msg.Contains("Access is denied") &&
               Ui(delegate { return form.StartupItem.Checked && form.StartupItem.Enabled; }), msg);
         startupFails = false;
+    }
+
+    // An EVENT_RECORD laid out like ETW's (x64): event id at 40, payload length at 86, payload pointer at 96.
+    static void FeedRecord(NetTrace t, int id, int pid, int size, byte[] daddr, byte[] saddr)
+    {
+        byte[] payload = new byte[8 + daddr.Length + saddr.Length + 8];
+        BitConverter.GetBytes(pid).CopyTo(payload, 0);
+        BitConverter.GetBytes(size).CopyTo(payload, 4);
+        daddr.CopyTo(payload, 8);
+        saddr.CopyTo(payload, 8 + daddr.Length);
+        IntPtr rec = Marshal.AllocHGlobal(112), data = Marshal.AllocHGlobal(payload.Length);
+        try
+        {
+            for (int i = 0; i < 112; i++) Marshal.WriteByte(rec, i, 0);
+            Marshal.Copy(payload, 0, data, payload.Length);
+            Marshal.WriteInt16(rec, 40, (short)id);
+            Marshal.WriteInt16(rec, 86, (short)payload.Length);
+            Marshal.WriteIntPtr(rec, 96, data);
+            t.OnRecord(rec);
+        }
+        finally { Marshal.FreeHGlobal(rec); Marshal.FreeHGlobal(data); }
+    }
+
+    static AppUsage UsageOf(ProcessSnapshot s, string name) { return s.Apps.Find(delegate(AppUsage a) { return a.Name == name; }); }
+
+    static void TestApps()
+    {
+        // every process with its memory, quickly
+        Stopwatch sw = Stopwatch.StartNew();
+        List<ProcInfo> procs = ProcessList.Read();
+        long readMs = sw.ElapsedMilliseconds;
+        int me = Process.GetCurrentProcess().Id;
+        ProcInfo self = procs.Find(delegate(ProcInfo p) { return p.Pid == me; });
+        Check("apps", "lists every process with its memory", procs.Count > 30 && self != null && self.Name == "TrackerTests.exe" && self.PrivateBytes > 1 << 20,
+              procs.Count + " processes, read in " + readMs + " ms; this one " + (self != null ? Fmt.Bytes(self.PrivateBytes) : "missing"));
+        Check("apps", "reading them is quick", readMs < 100, readMs + " ms");
+
+        // network events: what counts, what doesn't
+        NetTrace t = new NetTrace();
+        byte[] google = { 8, 8, 8, 8 }, lan = { 192, 168, 1, 20 }, loop = { 127, 0, 0, 1 };
+        byte[] v6 = new byte[16], v6loop = new byte[16];
+        v6[0] = 0x2A; v6[15] = 7; v6loop[15] = 1;
+        FeedRecord(t, 11, 1234, 5000, lan, google);    // TCP IPv4 received
+        FeedRecord(t, 10, 1234, 700, google, lan);     // TCP IPv4 sent
+        FeedRecord(t, 43, 1234, 300, lan, google);     // UDP IPv4 received
+        FeedRecord(t, 26, 99, 2000, v6, v6);           // TCP IPv6 sent
+        FeedRecord(t, 11, 1234, 9999, loop, loop);     // to the computer itself: left out
+        FeedRecord(t, 27, 99, 8888, v6loop, v6loop);   // ::1: left out
+        FeedRecord(t, 12, 1234, 4444, lan, google);    // another event: left out
+        Dictionary<int, long[]> got = t.Take();
+        Check("apps", "network events counted per process", got.ContainsKey(1234) && got[1234][0] == 5300 && got[1234][1] == 700 &&
+              got.ContainsKey(99) && got[99][1] == 2000 && got[99][0] == 0,
+              got.ContainsKey(1234) ? got[1234][0] + " in, " + got[1234][1] + " out" : "none");
+        Check("apps", "taking the counts starts them again", t.Take().Count == 0, "");
+        if (!Native.IsAdmin())
+        {
+            string realName = NetTrace.SessionName;
+            NetTrace.SessionName = "BBSystemTracker Test " + Guid.NewGuid().ToString("N");
+            NetTrace n = new NetTrace();
+            n.Start();
+            Check("apps", "without admin rights network per app says so", !n.Running && n.Error == "needs administrator", n.Error);
+            n.Dispose();
+            NetTrace.SessionName = realName;
+        }
+
+        // grouping by app, rates, totals, a process that ended
+        ProcessMonitor m = new ProcessMonitor();
+        List<ProcInfo> list = new List<ProcInfo>
+        {
+            new ProcInfo { Pid = 10, Name = "chrome.exe", PrivateBytes = 300L << 20 },
+            new ProcInfo { Pid = 11, Name = "chrome.exe", PrivateBytes = 200L << 20 },
+            new ProcInfo { Pid = 20, Name = "steam.exe", PrivateBytes = 100L << 20 },
+        };
+        Dictionary<int, long[]> traffic = new Dictionary<int, long[]> { { 10, new long[] { 1000, 100 } }, { 11, new long[] { 3000, 0 } } };
+        m.Build(list, traffic, 2.0);
+        list.RemoveAt(2);
+        ProcessSnapshot s = m.Build(list, new Dictionary<int, long[]> { { 10, new long[] { 2000, 0 } }, { 20, new long[] { 500, 50 } } }, 1.0);
+        AppUsage chrome = UsageOf(s, "chrome.exe"), steam = UsageOf(s, "steam.exe");
+        Check("apps", "processes grouped by app", chrome != null && chrome.Count == 2 && chrome.MemBytes == 500L << 20, chrome != null ? chrome.Count + " processes" : "none");
+        Check("apps", "rate per second and total since start", chrome != null && chrome.DownBps == 2000 && chrome.TotalDown == 6000 && chrome.TotalUp == 100,
+              chrome != null ? chrome.DownBps + " B/s, " + chrome.TotalDown + " total" : "");
+        Check("apps", "traffic of an app that just ended keeps its name", steam != null && steam.Count == 0 && steam.UpBps == 50, "");
+
+        // the alert rule
+        BandwidthAlerts rule = new BandwidthAlerts { DownMBps = 10, UpMBps = 0, Seconds = 3 };
+        DateTime now = new DateTime(2026, 12, 12, 12, 0, 0);
+        Func<float, int> second = delegate(float mbps)
+        {
+            ProcessSnapshot snap = new ProcessSnapshot();
+            snap.Apps.Add(new AppUsage { Name = "big.exe", DownBps = mbps * 1024 * 1024, UpBps = 50 * 1024 * 1024 });
+            now = now.AddSeconds(1);
+            return rule.Check(snap, now).Count;
+        };
+        int a1 = second(12) + second(12);
+        int a2 = second(12);
+        int a3 = second(12) + second(12);
+        Check("alerts", "an alert only after the set seconds over the limit (upload, off, never)", a1 == 0 && a2 == 1, a1 + " then " + a2);
+        Check("alerts", "no second alert while it stays over", a3 == 0, "");
+        int a4 = second(5) + second(12) + second(12) + second(12);
+        Check("alerts", "under the limit again: not before five minutes", a4 == 0, "");
+        now = now.AddMinutes(5);
+        int a5 = second(5) + second(12) + second(12) + second(12);
+        Check("alerts", "after five minutes it can alert again", a5 == 1, a5 + " alerts");
+        BandwidthAlert text = new BandwidthAlert { App = "big.exe", Bps = 12.5f * 1024 * 1024, LimitBps = 10 * 1024 * 1024, Seconds = 3 };
+        Check("alerts", "the alert says what and why", text.Text.StartsWith("big.exe is downloading 12.5 MB/s.") && text.Text.Contains("over 10.0 MB/s for 3 s"), text.Text.Replace("\n", " "));
+
+        // saved and read back, on a computer that writes 1,5 for 1.5
+        CultureInfo was = Thread.CurrentThread.CurrentCulture;
+        Thread.CurrentThread.CurrentCulture = new CultureInfo("tr-TR");
+        try
+        {
+            new BandwidthAlerts { DownMBps = 1.5f, UpMBps = 0, Seconds = 7 }.Save();
+            BandwidthAlerts back = new BandwidthAlerts();
+            back.Load();
+            Check("alerts", "settings saved and read back (Turkish number format)", back.DownMBps == 1.5f && back.UpMBps == 0 && back.Seconds == 7,
+                  back.DownMBps + " / " + back.UpMBps + " / " + back.Seconds);
+        }
+        finally { Thread.CurrentThread.CurrentCulture = was; }
+
+        // the window: alerts shown, the Apps page and overview cards
+        List<BandwidthAlert> shown = new List<BandwidthAlert>();
+        MainForm.ShowAlert = delegate(BandwidthAlert b) { lock (shown) shown.Add(b); };
+        MainForm.ShowAlertsDialog = delegate(AlertsDialog d, IWin32Window owner)
+        {
+            d.DownOn.Checked = true; d.Down.Value = 2; d.UpOn.Checked = false; d.Seconds.Value = 1;
+            d.StartPosition = FormStartPosition.Manual;
+            d.Location = form.Location;
+            d.Opacity = 0;
+            d.Show(owner);
+            d.Refresh();
+            using (Bitmap b = new Bitmap(d.Width, d.Height)) { d.DrawToBitmap(b, new Rectangle(Point.Empty, d.Size)); b.Save(Path.Combine(outDir, "alerts-dialog.png")); }
+            d.Hide();
+            return DialogResult.OK;
+        };
+        Ui(delegate { form.EditAlerts(); });
+        Check("alerts", "the dialog sets the rule", Ui(delegate { return form.Alerts.DownMBps == 2 && form.Alerts.UpMBps == 0 && form.Alerts.Seconds == 1; }) &&
+              Settings.Get("alert.down") == "2", "");
+        ProcessSnapshot fake = new ProcessSnapshot { NetworkAvailable = true };
+        fake.Apps.Add(new AppUsage { Name = "steam.exe", Count = 3, DownBps = 24.6f * 1024 * 1024, UpBps = 40 * 1024, MemBytes = 412L << 20, TotalDown = 9L << 30, TotalUp = 120L << 20 });
+        fake.Apps.Add(new AppUsage { Name = "chrome.exe", Count = 31, DownBps = 310 * 1024, UpBps = 22 * 1024, MemBytes = 3100L << 20, TotalDown = 1400L << 20, TotalUp = 90L << 20 });
+        fake.Apps.Add(new AppUsage { Name = "Discord.exe", Count = 6, DownBps = 18 * 1024, UpBps = 9 * 1024, MemBytes = 640L << 20, TotalDown = 80L << 20, TotalUp = 30L << 20 });
+        fake.Apps.Add(new AppUsage { Name = "explorer.exe", Count = 1, MemBytes = 150L << 20 });
+        Ui(delegate
+        {
+            form.Size = new Size(1180, 780);
+            form.OnApps(fake);
+            SelectTab(3);
+            Picture("apps");
+            SelectTab(0);
+            Picture("overview-apps");
+        });
+        Check("alerts", "an app over the limit shows the alert, and the log says so", shown.Count == 1 && shown[0].App == "steam.exe" &&
+              Ui(delegate { return LogText(); }).Contains("Bandwidth alert|steam.exe"), shown.Count + " shown");
+        string firstRow = Ui(delegate { return form.AppGrid.Rows.Count > 0 ? form.AppGrid.Rows[0].Cells[0].Value as string : ""; });
+        Check("apps", "Apps page: the busiest app first", firstRow == "steam.exe" && Ui(delegate { return form.AppGrid.Rows.Count; }) == 4, firstRow);
+        typeof(MainForm).GetMethod("SortApps", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(form, new object[] { 4 });
+        firstRow = Ui(delegate { return form.AppGrid.Rows[0].Cells[0].Value as string; });
+        Check("apps", "sorting by memory puts the largest first", firstRow == "chrome.exe", firstRow);
+        Card memCard = Ui(delegate { return new List<Card>(form.Dash.Cards).Find(delegate(Card c) { return c.Key == "memapps"; }); });
+        Card netCard = Ui(delegate { return new List<Card>(form.Dash.Cards).Find(delegate(Card c) { return c.Key == "netapps"; }); });
+        Check("apps", "overview: memory and network by app", memCard != null && memCard.Meters.Count == 4 && memCard.Meters[0].Label.StartsWith("chrome.exe") &&
+              netCard != null && netCard.Meters.Count == 3 && netCard.Meters[0].Label == "steam.exe", "");
+
+        // the real monitor reports within a second or so
+        ProcessSnapshot real = null;
+        WaitFor(delegate { real = Ui(delegate { return form.LastApps; }); return real != null && real != fake; }, 3000);
+        Check("apps", "the real list arrives every second", real != null && real != fake && real.Apps.Count > 10,
+              real != null ? real.Apps.Count + " apps; network: " + (real.NetworkAvailable ? "on" : real.NetworkError) : "nothing");
+        Ui(delegate { form.Alerts.DownMBps = 0; });
     }
 
     // ---- helpers ----
