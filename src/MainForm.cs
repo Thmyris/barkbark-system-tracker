@@ -16,7 +16,7 @@ namespace BarkBarkTracker
     public sealed class MainForm : Form
     {
         // ---- for the tests ----
-        internal static bool TestMode;                    // no update check, no device timer
+        internal static bool TestMode = false;                    // no update check, no device timer
         internal static Func<List<Device>> ScanDevices = Devices.Scan;
 
         readonly DateTime started = DateTime.Now;

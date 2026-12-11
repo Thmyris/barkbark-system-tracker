@@ -1,0 +1,16 @@
+# Changelog
+
+What changed in each release. Newest first. "Unreleased" is everything
+since the last release; it becomes the next version's notes (which the
+app's update box shows as "What's new").
+
+## Unreleased (first release)
+
+- **Live overview of the PC:** CPU, each graphics card, memory, network and disks, with a two-minute graph, temperatures, clocks, power, fans and video memory.
+- **Every sensor in one list** (Sensors page), with its lowest and highest value since the start.
+- **Peripherals:** USB devices with the port they're plugged into, Bluetooth devices (connected or only paired), monitors by their model name, and since when each one is there.
+- **Battery levels** of Bluetooth devices that report them, on the overview and the Devices page.
+- **A log** of what was plugged in, unplugged, connected or disconnected, and batteries going low.
+- **PC uptime** in the header.
+- **Runs as administrator,** so CPU temperatures, fans and disks can be read.
+- **Updates itself** from GitHub releases (Help > Check for updates).
