@@ -574,6 +574,83 @@ static class TrackerTests
         Check("apps", "the real list arrives every second", real != null && real != fake && real.Apps.Count > 10,
               real != null ? real.Apps.Count + " apps; network: " + (real.NetworkAvailable ? "on" : real.NetworkError) : "nothing");
         Ui(delegate { form.Alerts.DownMBps = 0; });
+        TestAppRules();
+    }
+
+    static void TestAppRules()
+    {
+        // the engine: never, own limit, the rest on the rule for every app
+        BandwidthAlerts rule = new BandwidthAlerts { DownMBps = 10, Seconds = 1 };
+        rule.PerApp["steam.exe"] = new AppRule { Never = true };
+        rule.PerApp["obs64.exe"] = new AppRule { UpMBps = 2 };
+        ProcessSnapshot snap = new ProcessSnapshot();
+        snap.Apps.Add(new AppUsage { Name = "steam.exe", DownBps = 80f * 1024 * 1024 });
+        snap.Apps.Add(new AppUsage { Name = "obs64.exe", DownBps = 30f * 1024 * 1024, UpBps = 3f * 1024 * 1024 });
+        snap.Apps.Add(new AppUsage { Name = "chrome.exe", DownBps = 12f * 1024 * 1024 });
+        List<BandwidthAlert> got = rule.Check(snap, DateTime.Now);
+        List<string> who = got.ConvertAll(delegate(BandwidthAlert b) { return b.App + (b.Upload ? " up" : " down"); });
+        Check("alerts", "own rules: never, own limit, the rest on the rule for every app",
+              who.Count == 2 && who.Contains("obs64.exe up") && who.Contains("chrome.exe down"), string.Join(", ", who.ToArray()));
+        BandwidthAlerts onlyOwn = new BandwidthAlerts();
+        onlyOwn.PerApp["obs64.exe"] = new AppRule { UpMBps = 2 };
+        Check("alerts", "an own limit alone turns alerts on", onlyOwn.On && !new BandwidthAlerts { PerApp = { } }.On, "");
+
+        // saved and read back
+        rule.PerApp["My App=v2.exe"] = new AppRule { DownMBps = 1.5f, UpMBps = 0.5f };
+        rule.Save();
+        BandwidthAlerts back = new BandwidthAlerts();
+        back.Load();
+        AppRule mine;
+        Check("alerts", "own rules saved and read back", back.PerApp.Count == 3 && back.PerApp["steam.exe"].Never && back.PerApp["obs64.exe"].UpMBps == 2 &&
+              back.PerApp.TryGetValue("My App=v2.exe", out mine) && mine.DownMBps == 1.5f && mine.UpMBps == 0.5f, Settings.Get("alert.apps"));
+
+        // the window: menu, own limit dialog, the list in the every-app dialog
+        Ui(delegate { form.Alerts.Load(); });
+        Ui(delegate { form.PrepareAppMenu("steam.exe"); });
+        Check("alerts", "the menu shows the app's rule", Ui(delegate { return form.AppNeverItem.Checked && !form.AppOwnItem.Checked && !form.AppGeneralItem.Checked; }), "");
+        Ui(delegate { form.PrepareAppMenu("obs64.exe"); });
+        string ownText = Ui(delegate { return form.AppOwnItem.Text; });
+        Check("alerts", "the menu names an own limit", ownText == "Own alert limit: upload over 2 MB/s...", ownText);
+        MainForm.ShowAlertsDialog = delegate(AlertsDialog d, IWin32Window owner)
+        {
+            HiddenPicture(d, "alerts-app-dialog", owner);
+            d.DownOn.Checked = true; d.Down.Value = 50; d.UpOn.Checked = false;
+            return DialogResult.OK;
+        };
+        Ui(delegate { form.EditAppAlert("steam.exe"); });
+        Check("alerts", "own limit dialog sets the app's limit", Ui(delegate { return !form.Alerts.PerApp["steam.exe"].Never && form.Alerts.PerApp["steam.exe"].DownMBps == 50; }), "");
+        MainForm.ShowAlertsDialog = delegate(AlertsDialog d, IWin32Window owner)
+        {
+            d.DownOn.Checked = false; d.UpOn.Checked = false;
+            return DialogResult.OK;
+        };
+        Ui(delegate { form.EditAppAlert("obs64.exe"); });
+        Check("alerts", "unticking both means never for that app", Ui(delegate { return form.Alerts.PerApp["obs64.exe"].Never; }), "");
+        MainForm.ShowAlertsDialog = delegate(AlertsDialog d, IWin32Window owner)
+        {
+            HiddenPicture(d, "alerts-dialog-own", owner);
+            d.OwnRules.SelectedIndex = 0;   // "My App=v2.exe", sorted first
+            d.RemoveSelected();
+            return DialogResult.OK;
+        };
+        Ui(delegate { form.EditAlerts(); });
+        Check("alerts", "Remove in the dialog drops an app's own rule", Ui(delegate { return form.Alerts.PerApp.Count == 2 && !form.Alerts.PerApp.ContainsKey("My App=v2.exe"); }), "");
+        Ui(delegate { form.SetAppRule("steam.exe", null); });
+        Check("alerts", "back to the rule for every app", Ui(delegate { return !form.Alerts.PerApp.ContainsKey("steam.exe"); }) &&
+              Ui(delegate { return LogText(); }).Contains("Bandwidth alert for steam.exe"), "");
+        Ui(delegate { form.Alerts.PerApp.Clear(); form.Alerts.Save(); });
+    }
+
+    // Shows a dialog fully transparent (never in front, never focused), draws it, hides it.
+    static void HiddenPicture(Form d, string name, IWin32Window owner)
+    {
+        d.StartPosition = FormStartPosition.Manual;
+        d.Location = form.Location;
+        d.Opacity = 0;
+        d.Show(owner);
+        d.Refresh();
+        using (Bitmap b = new Bitmap(d.Width, d.Height)) { d.DrawToBitmap(b, new Rectangle(Point.Empty, d.Size)); b.Save(Path.Combine(outDir, name + ".png")); }
+        d.Hide();
     }
 
     // ---- helpers ----

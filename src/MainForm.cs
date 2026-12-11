@@ -655,13 +655,71 @@ namespace BarkBarkTracker
             }
         }
 
+        // Apps page, right-click an app: its own limit, never alert, or back to the rule for every app.
+        readonly ContextMenuStrip appMenu = new ContextMenuStrip();
+        internal ToolStripMenuItem AppOwnItem, AppNeverItem, AppGeneralItem;
+        string menuApp;
+
+        void BuildAppMenu()
+        {
+            appMenu.Renderer = new ToolStripProfessionalRenderer(new DarkColors());
+            appMenu.BackColor = Theme.Card;
+            appMenu.Font = Theme.Ui(9.5f);
+            AppOwnItem = new ToolStripMenuItem("Own alert limit...", null, delegate { EditAppAlert(menuApp); });
+            AppNeverItem = new ToolStripMenuItem("Never alert for this app", null, delegate { SetAppRule(menuApp, new AppRule { Never = true }); });
+            AppGeneralItem = new ToolStripMenuItem("Use the rule for every app", null, delegate { SetAppRule(menuApp, null); });
+            appMenu.Items.AddRange(new ToolStripItem[] { AppOwnItem, AppNeverItem, AppGeneralItem });
+            foreach (ToolStripItem i in appMenu.Items) i.ForeColor = Theme.Text;
+            AppGrid.CellMouseDown += delegate(object o, DataGridViewCellMouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Right || e.RowIndex < 0) return;
+                AppGrid.CurrentCell = AppGrid.Rows[e.RowIndex].Cells[Math.Max(0, e.ColumnIndex)];
+                string app = AppGrid.Rows[e.RowIndex].Tag as string;
+                if (app == null) return;
+                PrepareAppMenu(app);
+                appMenu.Show(AppGrid, AppGrid.PointToClient(Cursor.Position));
+            };
+        }
+
+        internal void PrepareAppMenu(string app)
+        {
+            menuApp = app;
+            AppRule r;
+            bool has = Alerts.PerApp.TryGetValue(app, out r);
+            AppOwnItem.Checked = has && !r.Never;
+            AppOwnItem.Text = has && !r.Never ? "Own alert limit: " + r.Describe() + "..." : "Own alert limit...";
+            AppNeverItem.Checked = has && r.Never;
+            AppGeneralItem.Checked = !has;
+        }
+
+        internal void EditAppAlert(string app)
+        {
+            if (app == null) return;
+            using (AlertsDialog d = new AlertsDialog(Alerts, app))
+            {
+                if (ShowAlertsDialog(d, this) != DialogResult.OK) return;
+                d.ApplyTo(Alerts);
+                Alerts.Save();
+                AddLog("Settings", "Bandwidth alert for " + app, Alerts.PerApp[app].Describe());
+            }
+        }
+
+        internal void SetAppRule(string app, AppRule rule)
+        {
+            if (app == null) return;
+            if (rule == null) Alerts.PerApp.Remove(app); else Alerts.PerApp[app] = rule;
+            Alerts.Save();
+            AddLog("Settings", "Bandwidth alert for " + app, rule == null ? "The rule for every app" : rule.Describe());
+        }
+
         string AlertSummary()
         {
             if (!Alerts.On) return "Off";
             List<string> parts = new List<string>();
             if (Alerts.DownMBps > 0) parts.Add("download over " + Alerts.DownMBps.ToString("0.#", CultureInfo.InvariantCulture) + " MB/s");
             if (Alerts.UpMBps > 0) parts.Add("upload over " + Alerts.UpMBps.ToString("0.#", CultureInfo.InvariantCulture) + " MB/s");
-            return "Any app: " + string.Join(" or ", parts.ToArray()) + " for " + Alerts.Seconds + " s";
+            string every = parts.Count > 0 ? "Any app: " + string.Join(" or ", parts.ToArray()) + " for " + Alerts.Seconds + " s" : "Every app: off";
+            return every + (Alerts.PerApp.Count > 0 ? "; " + Alerts.PerApp.Count + " with their own rule" : "");
         }
 
         // ---- Logitech devices over HID++: every minute, and after a device change ----
@@ -948,6 +1006,7 @@ namespace BarkBarkTracker
             alertsItem.ForeColor = Theme.Text;
             optionsMenu.Items.Add(alertsItem);
             Alerts.Load();
+            BuildAppMenu();
             BuildHelpMenu();
         }
 

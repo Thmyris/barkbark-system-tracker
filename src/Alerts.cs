@@ -26,16 +26,51 @@ namespace BarkBarkTracker
         }
     }
 
+    // An app's own rule: never alert, or its own limits (0: that direction not watched).
+    public sealed class AppRule
+    {
+        public bool Never;
+        public float DownMBps, UpMBps;
+
+        // For the list in the dialog: "↓ 1.5 MB/s  ↑ 0.5 MB/s", or "never".
+        public string Short()
+        {
+            if (Never || (DownMBps <= 0 && UpMBps <= 0)) return "never";
+            string s = "";
+            if (DownMBps > 0) s += "↓ " + DownMBps.ToString("0.#", CultureInfo.InvariantCulture) + " MB/s";
+            if (UpMBps > 0) s += (s.Length > 0 ? "   " : "") + "↑ " + UpMBps.ToString("0.#", CultureInfo.InvariantCulture) + " MB/s";
+            return s;
+        }
+
+        public string Describe()
+        {
+            if (Never) return "never";
+            List<string> parts = new List<string>();
+            if (DownMBps > 0) parts.Add("download over " + DownMBps.ToString("0.#", CultureInfo.InvariantCulture) + " MB/s");
+            if (UpMBps > 0) parts.Add("upload over " + UpMBps.ToString("0.#", CultureInfo.InvariantCulture) + " MB/s");
+            return parts.Count > 0 ? string.Join(" or ", parts.ToArray()) : "never";
+        }
+    }
+
     public sealed class BandwidthAlerts
     {
-        public float DownMBps, UpMBps;        // 0: off
+        public float DownMBps, UpMBps;        // the rule for every app; 0: off
         public int Seconds = 5;
         public TimeSpan Cooldown = TimeSpan.FromMinutes(5);
+        public readonly Dictionary<string, AppRule> PerApp = new Dictionary<string, AppRule>(StringComparer.OrdinalIgnoreCase);
 
         sealed class State { public int Over; public bool Armed = true; public DateTime Last = DateTime.MinValue; }
         readonly Dictionary<string, State> states = new Dictionary<string, State>(StringComparer.OrdinalIgnoreCase);
 
-        public bool On { get { return DownMBps > 0 || UpMBps > 0; } }
+        public bool On
+        {
+            get
+            {
+                if (DownMBps > 0 || UpMBps > 0) return true;
+                foreach (AppRule r in PerApp.Values) if (!r.Never && (r.DownMBps > 0 || r.UpMBps > 0)) return true;
+                return false;
+            }
+        }
 
         public void Load()
         {
@@ -43,6 +78,21 @@ namespace BarkBarkTracker
             UpMBps = Number("alert.up");
             int s;
             Seconds = int.TryParse(Settings.Get("alert.seconds"), NumberStyles.Integer, CultureInfo.InvariantCulture, out s) && s >= 1 ? s : 5;
+            // "steam.exe=never|chrome.exe=50/0": app=never or app=download/upload
+            PerApp.Clear();
+            string apps = Settings.Get("alert.apps") ?? "";
+            foreach (string item in apps.Split('|'))
+            {
+                int eq = item.LastIndexOf('=');
+                if (eq <= 0) continue;
+                string name = item.Substring(0, eq), v = item.Substring(eq + 1);
+                if (v == "never") { PerApp[name] = new AppRule { Never = true }; continue; }
+                string[] du = v.Split('/');
+                float d, u;
+                if (du.Length == 2 && float.TryParse(du[0], NumberStyles.Float, CultureInfo.InvariantCulture, out d) &&
+                    float.TryParse(du[1], NumberStyles.Float, CultureInfo.InvariantCulture, out u))
+                    PerApp[name] = new AppRule { DownMBps = Math.Max(0, d), UpMBps = Math.Max(0, u) };
+            }
         }
 
         public void Save()
@@ -50,6 +100,19 @@ namespace BarkBarkTracker
             Settings.Set("alert.down", DownMBps.ToString(CultureInfo.InvariantCulture));
             Settings.Set("alert.up", UpMBps.ToString(CultureInfo.InvariantCulture));
             Settings.Set("alert.seconds", Seconds.ToString(CultureInfo.InvariantCulture));
+            List<string> items = new List<string>();
+            foreach (KeyValuePair<string, AppRule> kv in PerApp)
+                items.Add(kv.Key + "=" + (kv.Value.Never ? "never" :
+                    kv.Value.DownMBps.ToString(CultureInfo.InvariantCulture) + "/" + kv.Value.UpMBps.ToString(CultureInfo.InvariantCulture)));
+            Settings.Set("alert.apps", string.Join("|", items.ToArray()));
+        }
+
+        // The limits that apply to an app, MB/s (0: not watched).
+        public void LimitsFor(string app, out float down, out float up)
+        {
+            AppRule r;
+            if (PerApp.TryGetValue(app, out r)) { down = r.Never ? 0 : r.DownMBps; up = r.Never ? 0 : r.UpMBps; }
+            else { down = DownMBps; up = UpMBps; }
         }
 
         static float Number(string key)
@@ -65,9 +128,11 @@ namespace BarkBarkTracker
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (AppUsage a in s.Apps)
             {
+                float downL, upL;
+                LimitsFor(a.Name, out downL, out upL);
                 for (int dir = 0; dir < 2; dir++)
                 {
-                    float limit = (dir == 0 ? DownMBps : UpMBps) * 1024 * 1024;
+                    float limit = (dir == 0 ? downL : upL) * 1024 * 1024;
                     if (limit <= 0) continue;
                     float bps = dir == 0 ? a.DownBps : a.UpBps;
                     string key = a.Name + (dir == 0 ? "|down" : "|up");
@@ -91,15 +156,24 @@ namespace BarkBarkTracker
         }
     }
 
-    // Options > Bandwidth alerts...
+
+    // Options > Bandwidth alerts... (every app), or Apps page > right-click > Own alert limit... (one app).
     public sealed class AlertsDialog : Form
     {
         public readonly CheckBox DownOn = new CheckBox(), UpOn = new CheckBox();
         public readonly NumericUpDown Down = new NumericUpDown(), Up = new NumericUpDown(), Seconds = new NumericUpDown();
+        public readonly ListBox OwnRules = new ListBox();     // every-app mode: apps with their own rule
+        public readonly string App;                           // null: the rule for every app
+        readonly List<string> removed = new List<string>();
+        readonly Dictionary<string, AppRule> rules;
 
-        public AlertsDialog(BandwidthAlerts a)
+        public AlertsDialog(BandwidthAlerts a) : this(a, null) { }
+
+        public AlertsDialog(BandwidthAlerts a, string app)
         {
-            Text = "Bandwidth alerts";
+            App = app;
+            rules = new Dictionary<string, AppRule>(a.PerApp, StringComparer.OrdinalIgnoreCase);
+            Text = app == null ? "Bandwidth alerts" : "Alert for " + app;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = MinimizeBox = false;
             ShowInTaskbar = false;
@@ -108,31 +182,79 @@ namespace BarkBarkTracker
             ForeColor = Theme.Text;
             Font = Theme.Ui(9.5f);
             AutoScaleMode = AutoScaleMode.None;
-            int pad = Theme.Px(18), y = pad, line = Theme.Px(36);
+            int pad = Theme.Px(18), y = pad, line = Theme.Px(36), width = Theme.Px(360);
 
-            Label intro = new Label
+            float down = a.DownMBps, up = a.UpMBps;
+            AppRule own;
+            if (app != null && rules.TryGetValue(app, out own) && !own.Never) { down = own.DownMBps; up = own.UpMBps; }
+
+            Controls.Add(new Label
             {
-                Text = "Show an alert when any app goes over:", AutoSize = true, ForeColor = Theme.SubText, Location = new Point(pad, y)
-            };
-            Controls.Add(intro);
+                Text = app == null ? "Show an alert when any app goes over:" : "Show an alert when " + app + " goes over:",
+                AutoSize = true, ForeColor = Theme.SubText, Location = new Point(pad, y)
+            });
             y += Theme.Px(30);
-            Row(DownOn, "Download", Down, a.DownMBps, ref y, line, pad);
-            Row(UpOn, "Upload", Up, a.UpMBps, ref y, line, pad);
+            Row(DownOn, "Download", Down, down, ref y, line, pad);
+            Row(UpOn, "Upload", Up, up, ref y, line, pad);
 
-            Label forL = new Label { Text = "for at least", AutoSize = true, Location = new Point(pad + Theme.Px(22), y + Theme.Px(4)) };
-            Controls.Add(forL);
             Seconds.Minimum = 1; Seconds.Maximum = 600; Seconds.Value = Math.Max(1, Math.Min(600, a.Seconds));
-            Style(Seconds, new Point(pad + Theme.Px(130), y));
-            Label secL = new Label { Text = "seconds", AutoSize = true, Location = new Point(pad + Theme.Px(220), y + Theme.Px(4)) };
-            Controls.Add(secL);
-            y += line + Theme.Px(10);
+            if (app == null)
+            {
+                Controls.Add(new Label { Text = "for at least", AutoSize = true, Location = new Point(pad + Theme.Px(22), y + Theme.Px(4)) });
+                Style(Seconds, new Point(pad + Theme.Px(130), y));
+                Controls.Add(new Label { Text = "seconds", AutoSize = true, Location = new Point(pad + Theme.Px(220), y + Theme.Px(4)) });
+                y += line + Theme.Px(6);
+
+                Controls.Add(new Label { Text = "Apps with their own rule (right-click an app on the Apps page):", AutoSize = false,
+                                         Size = new Size(width - 2 * pad, Theme.Px(36)), ForeColor = Theme.SubText, Location = new Point(pad, y) });
+                y += Theme.Px(38);
+                OwnRules.Location = new Point(pad, y);
+                OwnRules.Size = new Size(width - 2 * pad, Theme.Px(92));
+                OwnRules.BackColor = Theme.Card;
+                OwnRules.ForeColor = Theme.Text;
+                OwnRules.BorderStyle = BorderStyle.FixedSingle;
+                OwnRules.IntegralHeight = false;
+                FillOwnRules();
+                Controls.Add(OwnRules);
+                Button remove = MakeButton("Remove", DialogResult.None, false);
+                remove.Location = new Point(pad, y + OwnRules.Height + Theme.Px(8));
+                remove.Click += delegate { RemoveSelected(); };
+                y += OwnRules.Height + Theme.Px(8);   // Remove sits on the left of Save / Cancel's row
+            }
+            else
+            {
+                Controls.Add(new Label { Text = "Untick both: never alert for this app.\nIt must stay over for " + a.Seconds + " s, as for every app.",
+                                         AutoSize = false, Size = new Size(width - 2 * pad, Theme.Px(40)), ForeColor = Theme.SubText, Location = new Point(pad, y) });
+                y += Theme.Px(48);
+            }
 
             Button ok = MakeButton("Save", DialogResult.OK, true), cancel = MakeButton("Cancel", DialogResult.Cancel, false);
-            ClientSize = new Size(Theme.Px(340), y + Theme.Px(36) + pad);
+            ClientSize = new Size(width, y + Theme.Px(32) + pad);
             cancel.Location = new Point(ClientSize.Width - pad - cancel.Width, y);
             ok.Location = new Point(cancel.Left - Theme.Px(8) - ok.Width, y);
             AcceptButton = ok;
             CancelButton = cancel;
+        }
+
+        void FillOwnRules()
+        {
+            OwnRules.Items.Clear();
+            List<string> names = new List<string>(rules.Keys);
+            names.Sort(StringComparer.OrdinalIgnoreCase);
+            foreach (string n in names) OwnRules.Items.Add(n + ":   " + rules[n].Short());
+            if (names.Count == 0) OwnRules.Items.Add("(none)");
+        }
+
+        // Removes the app on the selected line (or the first, when none is selected).
+        public void RemoveSelected()
+        {
+            List<string> names = new List<string>(rules.Keys);
+            names.Sort(StringComparer.OrdinalIgnoreCase);
+            if (names.Count == 0) return;
+            int i = Math.Max(0, Math.Min(names.Count - 1, OwnRules.SelectedIndex));
+            removed.Add(names[i]);
+            rules.Remove(names[i]);
+            FillOwnRules();
         }
 
         void Row(CheckBox on, string label, NumericUpDown n, float value, ref int y, int line, int pad)
@@ -151,8 +273,7 @@ namespace BarkBarkTracker
             Style(n, new Point(pad + Theme.Px(130), y));
             n.Enabled = on.Checked;
             on.CheckedChanged += delegate { n.Enabled = on.Checked; };
-            Label unit = new Label { Text = "MB/s", AutoSize = true, Location = new Point(pad + Theme.Px(220), y + Theme.Px(4)) };
-            Controls.Add(unit);
+            Controls.Add(new Label { Text = "MB/s", AutoSize = true, Location = new Point(pad + Theme.Px(220), y + Theme.Px(4)) });
             y += line;
         }
 
@@ -179,12 +300,19 @@ namespace BarkBarkTracker
             return b;
         }
 
-        // What the dialog says now, into the rule.
+        // What the dialog says now, into the rules.
         public void ApplyTo(BandwidthAlerts a)
         {
-            a.DownMBps = DownOn.Checked ? (float)Down.Value : 0;
-            a.UpMBps = UpOn.Checked ? (float)Up.Value : 0;
+            float down = DownOn.Checked ? (float)Down.Value : 0, up = UpOn.Checked ? (float)Up.Value : 0;
+            if (App != null)
+            {
+                a.PerApp[App] = down > 0 || up > 0 ? new AppRule { DownMBps = down, UpMBps = up } : new AppRule { Never = true };
+                return;
+            }
+            a.DownMBps = down;
+            a.UpMBps = up;
             a.Seconds = (int)Seconds.Value;
+            foreach (string r in removed) a.PerApp.Remove(r);
         }
 
         protected override void OnHandleCreated(EventArgs e)
