@@ -46,6 +46,7 @@ static class TrackerTests
         MainForm.StartupIsOn = delegate { return fakeStartup; };
         MainForm.SetStartup = delegate(bool on) { if (startupFails) throw new IOException("Access is denied."); fakeStartup = on; };
         MainForm.RepairStartup = delegate { };
+        MainForm.ScanLogitech = delegate { return new List<LogiDevice>(); };   // the real one is checked by LogiProbe
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
 

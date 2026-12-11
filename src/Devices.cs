@@ -29,6 +29,8 @@ namespace BarkBarkTracker
         public bool Connected = true;
         public DateTime? Since;         // plugged in / connected at (null: not known)
         public string Detail = "";     // instance id(s), for the tooltip
+
+        public Device Copy() { return (Device)MemberwiseClone(); }
     }
 
     public static class Devices

@@ -19,7 +19,7 @@ Copy-Item (Join-Path $lib '*.dll') $bin -Force
 Copy-Item (Join-Path $root 'THIRD-PARTY-NOTICES.txt') $bin -Force
 
 $app = @('App.cs', 'Program.cs', 'Native.cs', 'Theme.cs', 'Settings.cs', 'Sensors.cs', 'Devices.cs', 'Dashboard.cs',
-         'MainForm.cs', 'UpdateDialog.cs', 'Startup.cs', 'BarkBarkUpdater.cs') | ForEach-Object { Join-Path $root "src\$_" }
+         'MainForm.cs', 'UpdateDialog.cs', 'Startup.cs', 'Logitech.cs', 'BarkBarkUpdater.cs') | ForEach-Object { Join-Path $root "src\$_" }
 $refs = @('/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.Web.Extensions.dll',
           '/r:System.IO.Compression.dll', '/r:System.IO.Compression.FileSystem.dll', "/r:$lib\LibreHardwareMonitorLib.dll")
 $icon = Join-Path $root 'assets\app.ico'
@@ -44,6 +44,8 @@ if ($Tests) {
     if ($LASTEXITCODE -ne 0) { throw 'csc failed building TrackerTests.exe' }
     & $csc /nologo /target:exe /platform:x64 "/r:$lib\LibreHardwareMonitorLib.dll" "/out:$bin\SensorProbe.exe" "$t\SensorProbe.cs"
     if ($LASTEXITCODE -ne 0) { throw 'csc failed building SensorProbe.exe' }
+    & $csc /nologo /target:exe /platform:x64 $refs "/out:$bin\LogiProbe.exe" /main:LogiProbe $app "$t\LogiProbe.cs"
+    if ($LASTEXITCODE -ne 0) { throw 'csc failed building LogiProbe.exe' }
     & $csc /nologo /target:exe "/out:$bin\DumpKeys.exe" "$root\src\Native.cs" "$t\DumpKeys.cs"
     if ($LASTEXITCODE -ne 0) { throw 'csc failed building DumpKeys.exe' }
 }

@@ -41,7 +41,7 @@ namespace BarkBarkTracker
         internal readonly Dashboard Dash;
         internal readonly DataGridView SensorGrid, DeviceGrid, LogGrid;
         readonly Control[] pages;
-        readonly Timer deviceTimer = new Timer(), devChangeTimer = new Timer(), clockTimer = new Timer(), updateTimer = new Timer();
+        readonly Timer deviceTimer = new Timer(), logiTimer = new Timer(), devChangeTimer = new Timer(), clockTimer = new Timer(), updateTimer = new Timer();
         readonly ContextMenuStrip helpMenu = new ContextMenuStrip(), optionsMenu = new ContextMenuStrip();
         ToolStripMenuItem updateItem;
 
@@ -90,7 +90,9 @@ namespace BarkBarkTracker
             deviceTimer.Interval = 5000;
             deviceTimer.Tick += delegate { ScanDevicesAsync(); };
             devChangeTimer.Interval = 700;
-            devChangeTimer.Tick += delegate { devChangeTimer.Stop(); ScanDevicesAsync(); };
+            devChangeTimer.Tick += delegate { devChangeTimer.Stop(); ScanDevicesAsync(); ScanLogitechAsync(); };
+            logiTimer.Interval = 60 * 1000;
+            logiTimer.Tick += delegate { ScanLogitechAsync(); };
             clockTimer.Interval = 1000;
             clockTimer.Tick += delegate { header.Invalidate(); };
             clockTimer.Start();
@@ -113,10 +115,12 @@ namespace BarkBarkTracker
             sensors.Start();
             foreach (Control p in pages) DarkScrollBars(p);
             ScanDevicesAsync();
+            ScanLogitechAsync();
             LoadStartupState();
             if (!TestMode)
             {
                 deviceTimer.Start();
+                logiTimer.Start();
                 updateTimer.Interval = 15 * 1000;   // the first look a little after starting, then hourly
                 updateTimer.Tick += delegate { updateTimer.Interval = 60 * 60 * 1000; AutoCheckForUpdate(); };
                 updateTimer.Start();
@@ -484,10 +488,48 @@ namespace BarkBarkTracker
                 Post(delegate
                 {
                     scanBusy = false;
-                    if (list != null) OnDevices(list);
+                    if (list != null) { windowsDevices = list; OnDevices(Logitech.Merge(list, logi)); }
                     if (scanAgain) { scanAgain = false; ScanDevicesAsync(); }
                 });
             });
+        }
+
+        // ---- Logitech devices over HID++: every minute, and after a device change ----
+        // A device that stops answering (asleep, off) stays, greyed out, until its receiver goes.
+
+        internal static Func<List<LogiDevice>> ScanLogitech = Logitech.Scan;
+        List<Device> windowsDevices;
+        List<LogiDevice> logi = new List<LogiDevice>();
+        bool logiBusy, logiAgain;
+        internal int LogiScans;
+
+        internal void ScanLogitechAsync()
+        {
+            if (logiBusy) { logiAgain = true; return; }
+            logiBusy = true;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<LogiDevice> found = null;
+                try { found = ScanLogitech(); }
+                catch (Exception ex) { Log.Write(ex); }
+                Post(delegate
+                {
+                    logiBusy = false;
+                    LogiScans++;
+                    if (found != null) OnLogitech(found);
+                    if (logiAgain) { logiAgain = false; ScanLogitechAsync(); }
+                });
+            });
+        }
+
+        internal void OnLogitech(List<LogiDevice> found)
+        {
+            Dictionary<string, LogiDevice> now = new Dictionary<string, LogiDevice>();
+            foreach (LogiDevice d in found) now[d.Key] = d;
+            foreach (LogiDevice old in logi)
+                if (!now.ContainsKey(old.Key) && old.OnReceiver) now[old.Key] = old.Answering ? old.Silent() : old;
+            logi = new List<LogiDevice>(now.Values);
+            if (windowsDevices != null) OnDevices(Logitech.Merge(windowsDevices, logi));
         }
 
         internal List<Device> CurrentDevices { get { return devices; } }
@@ -503,7 +545,7 @@ namespace BarkBarkTracker
             {
                 Device o;
                 bool had = old.TryGetValue(d.Key, out o);
-                if (d.Kind == "Bluetooth")
+                if (d.Kind == "Bluetooth" || d.Kind == "Wireless")
                 {
                     // Windows keeps no "connected at" for Bluetooth: the tracker notes it when it sees it.
                     bool wasConnected = had && o.Connected;
@@ -512,7 +554,9 @@ namespace BarkBarkTracker
                     DateTime at;
                     d.Since = connectedAt.TryGetValue(d.Key, out at) ? at : (DateTime?)null;
                     if (devicesScanned && had && d.Connected != o.Connected)
-                        AddLog(d.Connected ? "Connected" : "Disconnected", d.Name, "Bluetooth");
+                        AddLog(d.Connected ? "Connected" : d.Kind == "Wireless" ? "Not answering" : "Disconnected", d.Name, d.Kind == "Wireless" ? d.Where : "Bluetooth");
+                    else if (devicesScanned && !had && d.Kind == "Wireless" && d.Connected)
+                        AddLog("Connected", d.Name, d.Where);
                 }
                 else if (devicesScanned && !had)
                     AddLog(d.Kind == "Monitor" ? "Monitor on" : "Plugged in", d.Name, d.Where);
@@ -522,7 +566,7 @@ namespace BarkBarkTracker
             if (devicesScanned)
                 foreach (Device o in devices)
                     if (!fresh.ContainsKey(o.Key))
-                        AddLog(o.Kind == "Monitor" ? "Monitor off" : o.Kind == "Bluetooth" ? "Removed" : "Unplugged", o.Name, o.Where);
+                        AddLog(o.Kind == "Monitor" ? "Monitor off" : o.Kind == "Bluetooth" ? "Removed" : o.Kind == "Wireless" ? "Gone" : "Unplugged", o.Name, o.Where);
             devices = now;
             devicesScanned = true;
             FillDevices();
@@ -549,8 +593,9 @@ namespace BarkBarkTracker
             Dash.Invalidate();
         }
 
-        static readonly string[] KindOrder = { "USB", "Bluetooth", "Monitor" };
-        static readonly string[] KindTitle = { "USB", "Bluetooth", "Monitors" };
+        static readonly string[] KindOrder = { "USB", "Wireless", "Bluetooth", "Monitor" };
+        static readonly string[] KindTitle = { "USB", "Wireless receivers", "Bluetooth", "Monitors" };
+        static readonly Color[] KindColor = { Theme.Cpu, Theme.Good, Theme.Ram, Theme.Gpu };
 
         void FillDevices()
         {
@@ -568,13 +613,13 @@ namespace BarkBarkTracker
                     return r != 0 && a.Kind == "USB" ? r : string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
                 });
                 int connected = list.FindAll(delegate(Device d) { return d.Connected; }).Count;
-                string title = KindTitle[k] + "  ·  " + (connected == list.Count ? list.Count.ToString() : connected + " connected, " + (list.Count - connected) + " paired");
+                string title = KindTitle[k] + "  ·  " + (connected == list.Count ? list.Count.ToString() : connected + " connected, " + (list.Count - connected) + (KindOrder[k] == "Wireless" ? " not answering" : " paired"));
                 int gi = DeviceGrid.Rows.Add(title, "", "", "", "");
-                StyleGroupRow(DeviceGrid.Rows[gi], k == 0 ? Theme.Cpu : k == 1 ? Theme.Ram : Theme.Gpu);
+                StyleGroupRow(DeviceGrid.Rows[gi], KindColor[k]);
                 foreach (Device d in list)
                 {
                     string since = d.Since.HasValue ? Fmt.When(d.Since) + "  ·  " + Fmt.Span(DateTime.Now - d.Since.Value) : (d.Connected ? "" : "–");
-                    if (d.Kind == "Bluetooth" && d.Connected && d.Since.HasValue && d.Since.Value == started) since = "before " + Fmt.When(started);
+                    if ((d.Kind == "Bluetooth" || d.Kind == "Wireless") && d.Connected && d.Since.HasValue && d.Since.Value == started) since = "before " + Fmt.When(started);
                     int ri = DeviceGrid.Rows.Add(d.Name, d.Type, d.Where, d.Battery.HasValue ? d.Battery.Value + " %" : "", since);
                     DataGridViewRow row = DeviceGrid.Rows[ri];
                     row.Tag = d.Key;
