@@ -6,6 +6,8 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.1)
 
+- **CPU fan speed** on the overview (and the pump, if there is one), read from the board's fan chip.
+
 ## v0.1 (2026-12-12)
 
 - **Live overview of the PC:** CPU, each graphics card, memory, network and disks, with a two-minute graph, temperatures, clocks, power, fans and video memory.

@@ -64,6 +64,8 @@ namespace BarkBarkTracker
 
         public float? CpuLoad, CpuTemp, CpuClock, CpuPower;
         public string CpuName = "";
+        public float? CpuFan, CpuFanPercent, CpuPump;   // rpm, rpm; from the board's fan chip (needs admin)
+        public string CpuFanName = "";
         public float? RamUsedGb, RamTotalGb;
         public float? NetDownBps, NetUpBps;
         public List<GpuFigures> Gpus = new List<GpuFigures>();
@@ -186,6 +188,21 @@ namespace BarkBarkTracker
                         snap.CpuPower = h.Get("Power", "Package", "CPU Package");
                         if (snap.CpuPower.HasValue && snap.CpuPower.Value <= 0) snap.CpuPower = null;
                         break;
+                    case "Motherboard":
+                        if (snap.CpuFan.HasValue) break;
+                        // The fan chip (Super I/O) is under the board. Boards it knows name the headers
+                        // ("CPU Fan", "Pump Fan"); others number them, and fan 1 is the CPU header on nearly all.
+                        SensorValue fan = FirstNamed(h, "Fan", "CPU"), pump = FirstNamed(h, "Fan", "Pump") ?? FirstNamed(h, "Fan", "AIO");
+                        if (fan == null) fan = h.Find("Fan", "Fan #1", "Fan 1");
+                        if (fan != null)
+                        {
+                            snap.CpuFan = fan.Value;
+                            snap.CpuFanName = fan.Name;
+                            SensorValue control = h.Find("Control", fan.Name);
+                            if (control != null) snap.CpuFanPercent = control.Value;
+                        }
+                        if (pump != null && pump != fan) snap.CpuPump = pump.Value;
+                        break;
                     case "Memory":
                         // "Total Memory" is RAM; "Virtual Memory" adds the page file.
                         if (h.Name.IndexOf("Virtual", StringComparison.OrdinalIgnoreCase) >= 0) break;
@@ -221,6 +238,13 @@ namespace BarkBarkTracker
                 if (a.Discrete != b.Discrete) return a.Discrete ? -1 : 1;
                 return (b.VramTotalMb ?? 0).CompareTo(a.VramTotalMb ?? 0);
             });
+        }
+
+        static SensorValue FirstNamed(HardwareValues h, string type, string contains)
+        {
+            foreach (SensorValue s in h.All())
+                if (s.Type == type && s.Value.HasValue && s.Name.IndexOf(contains, StringComparison.OrdinalIgnoreCase) >= 0) return s;
+            return null;
         }
 
         static GpuFigures GpuOf(HardwareValues h)

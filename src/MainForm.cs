@@ -284,6 +284,9 @@ namespace BarkBarkTracker
             cpuCard.Facts.Add(new Fact("Temperature", s.CpuTemp.HasValue ? Fmt.Temp(s.CpuTemp) : (!admin ? "needs admin" : !pawnIo ? "needs PawnIO" : "–"), Theme.TempColor(s.CpuTemp)));
             cpuCard.Facts.Add(new Fact("Clock", Fmt.Mhz(s.CpuClock), Theme.Text));
             cpuCard.Facts.Add(new Fact("Power", Fmt.Watts(s.CpuPower), Theme.Text));
+            cpuCard.Facts.Add(new Fact("Fan", s.CpuFan.HasValue ? Fmt.Rpm(s.CpuFan) + (s.CpuFanPercent.HasValue ? " · " + Fmt.Pct(s.CpuFanPercent) : "")
+                                              : (!admin ? "needs admin" : !pawnIo ? "needs PawnIO" : "–"), Theme.Text));
+            if (s.CpuPump.HasValue) cpuCard.Facts.Add(new Fact("Pump", Fmt.Rpm(s.CpuPump), Theme.Text));
 
             // GPUs: one card each
             if (gpuCards.Count != s.Gpus.Count) { gpuCards.Clear(); relayout = true; }

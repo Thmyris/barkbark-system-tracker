@@ -77,6 +77,7 @@ static class TrackerTests
             Step("formats", TestFormats);
             Step("device scan", TestDeviceScan);
             Step("sensors", TestSensors);
+            Step("cpu fan", TestCpuFan);
             Step("device events", TestDeviceEvents);
             Step("logitech", TestLogitech);
             Step("pages", TestPages);
@@ -200,6 +201,33 @@ static class TrackerTests
         Check("events", "battery card lists the devices with a battery", bat != null && bat.Meters.Count == 2, bat != null ? bat.Meters.Count + " meters" : "no card");
         // back to the real devices
         Ui(delegate { form.OnDevices(Devices.Scan()); });
+    }
+
+    static HardwareValues Board(params object[] sensors)
+    {
+        HardwareValues chip = new HardwareValues { Name = "Nuvoton NCT6687D", Kind = "SuperIO" };
+        for (int i = 0; i < sensors.Length; i += 3)
+            chip.Sensors.Add(new SensorValue { Type = (string)sensors[i], Name = (string)sensors[i + 1], Value = (float)sensors[i + 2] });
+        HardwareValues board = new HardwareValues { Name = "Test Board", Kind = "Motherboard" };
+        board.Sub.Add(chip);
+        return board;
+    }
+
+    static void TestCpuFan()
+    {
+        Snapshot named = new Snapshot();
+        named.Hardware.Add(Board("Fan", "System Fan #1", 800f, "Fan", "CPU Fan", 1210f, "Fan", "Pump Fan", 2650f, "Control", "CPU Fan", 41f));
+        Sensors.Pick(named);
+        Check("cpu fan", "named header: CPU fan, its % and the pump", named.CpuFan == 1210f && named.CpuFanPercent == 41f && named.CpuPump == 2650f,
+              named.CpuFan + " rpm, " + named.CpuFanPercent + " %, pump " + named.CpuPump);
+        Snapshot numbered = new Snapshot();
+        numbered.Hardware.Add(Board("Fan", "Fan #2", 700f, "Fan", "Fan #1", 980f));
+        Sensors.Pick(numbered);
+        Check("cpu fan", "numbered headers: fan 1", numbered.CpuFan == 980f && numbered.CpuFanName == "Fan #1" && !numbered.CpuPump.HasValue, numbered.CpuFanName);
+        Snapshot none = new Snapshot();
+        none.Hardware.Add(Board());
+        Sensors.Pick(none);
+        Check("cpu fan", "no fan chip: nothing", !none.CpuFan.HasValue, "");
     }
 
     static LogiDevice Logi(int index, string name, int? battery, params string[] parents)
