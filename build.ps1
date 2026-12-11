@@ -15,7 +15,12 @@ if (-not (Test-Path (Join-Path $lib 'LibreHardwareMonitorLib.dll'))) {
     & python (Join-Path $root 'tools\fetch_libs.py')
     if ($LASTEXITCODE -ne 0) { throw 'fetch_libs.py failed' }
 }
-Copy-Item (Join-Path $lib '*.dll') $bin -Force
+# Only changed DLLs are copied: a running copy of the app keeps its DLLs locked.
+Get-ChildItem $lib -Filter '*.dll' | ForEach-Object {
+    $dest = Join-Path $bin $_.Name
+    $old = Get-Item $dest -ErrorAction SilentlyContinue
+    if ($null -eq $old -or $old.Length -ne $_.Length -or $old.LastWriteTimeUtc -ne $_.LastWriteTimeUtc) { Copy-Item $_.FullName $dest -Force }
+}
 Copy-Item (Join-Path $root 'THIRD-PARTY-NOTICES.txt') $bin -Force
 
 $app = @('App.cs', 'Program.cs', 'Native.cs', 'Theme.cs', 'Settings.cs', 'Sensors.cs', 'Devices.cs', 'Dashboard.cs',
