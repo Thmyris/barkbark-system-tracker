@@ -45,6 +45,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
+; Offered only when PawnIO is missing, and never in a silent (update) install.
+Name: "pawnio"; Description: "Download and install the &PawnIO driver (needed for CPU temperatures, fans and disks)"; GroupDescription: "Sensor driver:"; Check: OfferPawnIo
 
 [InstallDelete]
 ; Over an older version: a PyInstaller --onedir build's bundle is cleared first, so files the new
@@ -77,3 +79,62 @@ begin
 end;
 
 // ---- the app's own additions go below this line (Pascal here: comments are // or { }) ----
+
+// ---- PawnIO ----
+// The sensor library reads the CPU, chipset and disks through the PawnIO driver (namazso). When it
+// isn't installed, the Tasks page offers it: its official setup is downloaded from its GitHub
+// release and run with -install (its own window; Windows asks for admin rights).
+const
+  PawnIoUrl = 'https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe';
+
+var
+  PawnIoPage: TDownloadWizardPage;
+  PawnIoReady: Boolean;
+
+function PawnIoInstalled: Boolean;
+begin
+  Result := RegKeyExists(HKLM64, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO') or
+            FileExists(ExpandConstant('{commonpf64}\PawnIO\PawnIOLib.dll'));
+end;
+
+function OfferPawnIo: Boolean;
+begin
+  Result := (not WizardSilent) and (not PawnIoInstalled);
+end;
+
+procedure InitializeWizard;
+begin
+  PawnIoPage := CreateDownloadPage('Downloading PawnIO', 'The sensor driver''s setup is being downloaded.', nil);
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if (CurPageID = wpReady) and WizardIsTaskSelected('pawnio') then
+  begin
+    PawnIoPage.Clear;
+    PawnIoPage.Add(PawnIoUrl, 'PawnIO_setup.exe', '');
+    PawnIoPage.Show;
+    try
+      try
+        PawnIoPage.Download;
+        PawnIoReady := True;
+      except
+        if not PawnIoPage.AbortedByUser then
+          SuppressibleMsgBox('PawnIO could not be downloaded:' + #13#10 + GetExceptionMessage + #13#10#13#10 +
+            'The tracker installs anyway. Get PawnIO later from https://pawnio.eu', mbError, MB_OK, IDOK);
+      end;
+    finally
+      PawnIoPage.Hide;
+    end;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Code: Integer;
+begin
+  if (CurStep = ssPostInstall) and PawnIoReady then
+    if not ShellExec('', ExpandConstant('{tmp}\PawnIO_setup.exe'), '-install', '', SW_SHOW, ewWaitUntilTerminated, Code) then
+      SuppressibleMsgBox('PawnIO''s setup could not start (' + SysErrorMessage(Code) + ').', mbError, MB_OK, IDOK);
+end;
