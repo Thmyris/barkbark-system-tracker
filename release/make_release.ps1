@@ -22,7 +22,7 @@ $App = @{
     # Run in the project root by cmd; builds what Files names.
     Build          = 'powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1'
     # What ships, relative to the project root ("folder\*" for a folder's contents).
-    Files          = @('bin\BBSystemTracker.exe', 'bin\*.dll')
+    Files          = @('bin\BBSystemTracker.exe', 'bin\*.dll', 'THIRD-PARTY-NOTICES.txt')
 }
 
 $root = Split-Path $PSScriptRoot -Parent

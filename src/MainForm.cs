@@ -703,7 +703,7 @@ namespace BarkBarkTracker
             helpMenu.Items.Add(new ToolStripSeparator());
             helpMenu.Items.Add(new ToolStripMenuItem("About", null, delegate
             {
-                Tell(App.Name + " v" + App.Version + "\n\nSensors: LibreHardwareMonitorLib (MPL 2.0).\nCPU temperatures need administrator rights and the PawnIO driver.");
+                Tell(App.Name + " v" + App.Version + "\n\nSensors: LibreHardwareMonitorLib (MPL 2.0). Licences of all libraries: THIRD-PARTY-NOTICES.txt next to the exe.\nCPU temperatures need administrator rights and the PawnIO driver.");
             }));
             foreach (ToolStripItem i in helpMenu.Items) i.ForeColor = Theme.Text;
         }

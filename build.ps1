@@ -16,6 +16,7 @@ if (-not (Test-Path (Join-Path $lib 'LibreHardwareMonitorLib.dll'))) {
     if ($LASTEXITCODE -ne 0) { throw 'fetch_libs.py failed' }
 }
 Copy-Item (Join-Path $lib '*.dll') $bin -Force
+Copy-Item (Join-Path $root 'THIRD-PARTY-NOTICES.txt') $bin -Force
 
 $app = @('App.cs', 'Program.cs', 'Native.cs', 'Theme.cs', 'Settings.cs', 'Sensors.cs', 'Devices.cs', 'Dashboard.cs',
          'MainForm.cs', 'UpdateDialog.cs', 'BarkBarkUpdater.cs') | ForEach-Object { Join-Path $root "src\$_" }
