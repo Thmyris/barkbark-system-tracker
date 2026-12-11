@@ -4,7 +4,9 @@ What changed in each release. Newest first. "Unreleased" is everything
 since the last release; it becomes the next version's notes (which the
 app's update box shows as "What's new").
 
-## Unreleased (first release)
+## Unreleased (since v0.1)
+
+## v0.1 (2026-12-12)
 
 - **Live overview of the PC:** CPU, each graphics card, memory, network and disks, with a two-minute graph, temperatures, clocks, power, fans and video memory.
 - **Every sensor in one list** (Sensors page), with its lowest and highest value since the start.
