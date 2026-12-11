@@ -24,6 +24,7 @@ namespace BarkBarkTracker
                     MainForm.ShowRunningCopy();
                     return;
                 }
+                MainForm.StartMinimized = Array.Exists(args, delegate(string a) { return string.Equals(a, Startup.Argument, StringComparison.OrdinalIgnoreCase); });
                 Run();
             }
         }

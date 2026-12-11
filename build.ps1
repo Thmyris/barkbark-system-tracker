@@ -19,7 +19,7 @@ Copy-Item (Join-Path $lib '*.dll') $bin -Force
 Copy-Item (Join-Path $root 'THIRD-PARTY-NOTICES.txt') $bin -Force
 
 $app = @('App.cs', 'Program.cs', 'Native.cs', 'Theme.cs', 'Settings.cs', 'Sensors.cs', 'Devices.cs', 'Dashboard.cs',
-         'MainForm.cs', 'UpdateDialog.cs', 'BarkBarkUpdater.cs') | ForEach-Object { Join-Path $root "src\$_" }
+         'MainForm.cs', 'UpdateDialog.cs', 'Startup.cs', 'BarkBarkUpdater.cs') | ForEach-Object { Join-Path $root "src\$_" }
 $refs = @('/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.Web.Extensions.dll',
           '/r:System.IO.Compression.dll', '/r:System.IO.Compression.FileSystem.dll', "/r:$lib\LibreHardwareMonitorLib.dll")
 $icon = Join-Path $root 'assets\app.ico'

@@ -17,10 +17,12 @@ namespace BarkBarkTracker
     {
         // ---- for the tests ----
         internal static bool TestMode = false;                    // no update check, no device timer
+        internal static bool StartMinimized;                      // /minimized: started by Start with Windows
         internal static Func<List<Device>> ScanDevices = Devices.Scan;
 
         readonly DateTime started = DateTime.Now;
-        readonly bool admin = Native.IsAdmin();
+        internal static Func<bool> IsAdmin = Native.IsAdmin;   // tests pretend
+        readonly bool admin = IsAdmin();
         readonly bool pawnIo = File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PawnIO", "PawnIOLib.dll"));
 
         Sensors sensors;
@@ -40,7 +42,7 @@ namespace BarkBarkTracker
         internal readonly DataGridView SensorGrid, DeviceGrid, LogGrid;
         readonly Control[] pages;
         readonly Timer deviceTimer = new Timer(), devChangeTimer = new Timer(), clockTimer = new Timer(), updateTimer = new Timer();
-        readonly ContextMenuStrip helpMenu = new ContextMenuStrip();
+        readonly ContextMenuStrip helpMenu = new ContextMenuStrip(), optionsMenu = new ContextMenuStrip();
         ToolStripMenuItem updateItem;
 
         public MainForm()
@@ -55,6 +57,7 @@ namespace BarkBarkTracker
             MinimumSize = new Size(Theme.Px(760), Theme.Px(520));
             StartPosition = FormStartPosition.Manual;
             RestoreBounds_();
+            if (StartMinimized) WindowState = FormWindowState.Minimized;
 
             header = new Header(this) { Dock = DockStyle.Top, Height = Theme.Px(64) };
             tabs = new TabBar { Dock = DockStyle.Top, Height = Theme.Px(40) };
@@ -81,7 +84,7 @@ namespace BarkBarkTracker
             tabs.Selected = ti >= 0 ? ti : 0;
             ShowPage();
 
-            BuildHelpMenu();
+            BuildMenus();
             BuildOverview();
 
             deviceTimer.Interval = 5000;
@@ -110,6 +113,7 @@ namespace BarkBarkTracker
             sensors.Start();
             foreach (Control p in pages) DarkScrollBars(p);
             ScanDevicesAsync();
+            LoadStartupState();
             if (!TestMode)
             {
                 deviceTimer.Start();
@@ -624,8 +628,12 @@ namespace BarkBarkTracker
             readonly MainForm form;
             readonly Font title = Theme.Ui(13f, FontStyle.Bold), small = Theme.Ui(9f), smallBold = Theme.Ui(9f, FontStyle.Bold);
             public long ReadMs;
-            Rectangle helpBox, adminBox;
-            bool hotHelp;
+            // the menu buttons at the right, left to right
+            readonly string[] labels = { "Options ▾", "Help ▾" };
+            readonly Rectangle[] boxes = new Rectangle[2];
+            int hot = -1;
+
+            ContextMenuStrip MenuOf(int i) { return i == 0 ? form.optionsMenu : form.helpMenu; }
 
             public Header(MainForm f)
             {
@@ -645,51 +653,141 @@ namespace BarkBarkTracker
                 string up = "PC up " + Fmt.Span(DateTime.Now - boot) + "  ·  since " + Fmt.When(boot);
                 TextRenderer.DrawText(g, up, small, new Point(pad, Theme.Px(36)), Theme.SubText, TextFormatFlags.NoPrefix);
 
-                // right side: Help, then the admin state
-                string help = "Help ▾";
-                Size hs = TextRenderer.MeasureText(g, help, smallBold);
-                helpBox = new Rectangle(Width - pad - hs.Width - Theme.Px(12), (Height - Theme.Px(28)) / 2, hs.Width + Theme.Px(12), Theme.Px(28));
-                if (hotHelp) using (SolidBrush b = new SolidBrush(Theme.CardHover)) g.FillRectangle(b, helpBox);
-                TextRenderer.DrawText(g, help, smallBold, helpBox, Theme.Text, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                // right side: the menu buttons, then the admin state
+                int right = Width - pad;
+                for (int i = labels.Length - 1; i >= 0; i--)
+                {
+                    Size hs = TextRenderer.MeasureText(g, labels[i], smallBold);
+                    boxes[i] = new Rectangle(right - hs.Width - Theme.Px(12), (Height - Theme.Px(28)) / 2, hs.Width + Theme.Px(12), Theme.Px(28));
+                    if (hot == i) using (SolidBrush b = new SolidBrush(Theme.CardHover)) g.FillRectangle(b, boxes[i]);
+                    TextRenderer.DrawText(g, labels[i], smallBold, boxes[i], Theme.Text, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                    right = boxes[i].X - Theme.Px(4);
+                }
+                int left = boxes[0].X - Theme.Px(18);
 
                 string state = form.admin ? "Administrator" : "Not administrator: no CPU temps, fans or disks";
                 Color sc = form.admin ? Theme.Good : Theme.Warn;
                 Size ss = TextRenderer.MeasureText(g, state, smallBold);
-                int sx = helpBox.X - Theme.Px(18) - ss.Width;
-                adminBox = new Rectangle(sx, Theme.Px(12), ss.Width, ss.Height);
+                int sx = left - ss.Width;
                 using (SolidBrush b = new SolidBrush(sc)) g.FillEllipse(b, sx - Theme.Px(14), Theme.Px(12) + ss.Height / 2 - Theme.Px(4), Theme.Px(8), Theme.Px(8));
                 TextRenderer.DrawText(g, state, smallBold, new Point(sx, Theme.Px(12)), sc, TextFormatFlags.NoPrefix);
                 string tracking = "Tracking " + Fmt.Span(DateTime.Now - form.started) + (ReadMs > 0 ? "  ·  read in " + ReadMs + " ms" : "");
                 Size ts = TextRenderer.MeasureText(g, tracking, small);
-                TextRenderer.DrawText(g, tracking, small, new Point(helpBox.X - Theme.Px(18) - ts.Width, Theme.Px(36)), Theme.Dim, TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, tracking, small, new Point(left - ts.Width, Theme.Px(36)), Theme.Dim, TextFormatFlags.NoPrefix);
                 using (Pen p = new Pen(Theme.Line)) g.DrawLine(p, 0, Height - 1, Width, Height - 1);
             }
 
             protected override void OnMouseMove(MouseEventArgs e)
             {
-                bool hot = helpBox.Contains(e.Location);
-                if (hot != hotHelp) { hotHelp = hot; Cursor = hot ? Cursors.Hand : Cursors.Default; Invalidate(); }
+                int h = HitTest(e.Location);
+                if (h != hot) { hot = h; Cursor = h >= 0 ? Cursors.Hand : Cursors.Default; Invalidate(); }
+            }
+
+            int HitTest(Point p)
+            {
+                for (int i = 0; i < boxes.Length; i++) if (boxes[i].Contains(p)) return i;
+                return -1;
             }
 
             protected override void OnMouseLeave(EventArgs e)
             {
-                if (hotHelp) { hotHelp = false; Cursor = Cursors.Default; Invalidate(); }
+                if (hot >= 0) { hot = -1; Cursor = Cursors.Default; Invalidate(); }
             }
 
             protected override void OnMouseClick(MouseEventArgs e)
             {
-                if (helpBox.Contains(e.Location)) form.helpMenu.Show(this, new Point(helpBox.Right - form.helpMenu.Width, helpBox.Bottom));
+                int h = HitTest(e.Location);
+                if (h < 0) return;
+                ContextMenuStrip m = MenuOf(h);
+                m.Show(this, new Point(boxes[h].Right - m.Width, boxes[h].Bottom));
             }
+        }
+
+        // ---- options menu: start with Windows ----
+        // Whether the task exists is asked once at start (schtasks takes ~100 ms), off the window's
+        // thread; the item follows each change. settings.txt keeps "startup=on" for the uninstaller.
+
+        internal static Func<bool> StartupIsOn = Startup.IsOn;
+        internal static Action<bool> SetStartup = delegate(bool on) { if (on) Startup.TurnOn(Application.ExecutablePath); else Startup.TurnOff(); };
+        internal static Action RepairStartup = delegate { Startup.Repair(Application.ExecutablePath); };
+        internal ToolStripMenuItem StartupItem;
+        internal bool StartupBusy;
+
+        void BuildMenus()
+        {
+            foreach (ContextMenuStrip m in new[] { optionsMenu, helpMenu })
+            {
+                m.Renderer = new ToolStripProfessionalRenderer(new DarkColors());
+                m.BackColor = Theme.Card;
+                m.ForeColor = Theme.Text;
+                m.Font = Theme.Ui(9.5f);
+            }
+            StartupItem = new ToolStripMenuItem("Start with Windows", null, delegate { ToggleStartup(); });
+            StartupItem.ToolTipText = "Starts the tracker when you sign in, as administrator, without asking.";
+            StartupItem.Enabled = false;   // until we know
+            optionsMenu.Items.Add(StartupItem);
+            optionsMenu.ShowItemToolTips = true;
+            StartupItem.ForeColor = Theme.Text;
+            BuildHelpMenu();
+        }
+
+        void LoadStartupState()
+        {
+            StartupBusy = true;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                bool on = false;
+                try
+                {
+                    on = StartupIsOn();
+                    if (on && admin) RepairStartup();
+                }
+                catch (Exception ex) { Log.Write(ex); }
+                Post(delegate { StartupBusy = false; ShowStartup(on); });
+            });
+        }
+
+        void ShowStartup(bool on)
+        {
+            StartupItem.Checked = on;
+            StartupItem.Enabled = true;
+            Settings.Set("startup", on ? "on" : "off");
+        }
+
+        internal void ToggleStartup()
+        {
+            if (StartupBusy) return;
+            bool want = !StartupItem.Checked;
+            if (want && !admin)
+            {
+                Tell("Start with Windows needs the tracker to run as administrator.");
+                return;
+            }
+            StartupBusy = true;
+            StartupItem.Enabled = false;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                Exception error = null;
+                try { SetStartup(want); }
+                catch (Exception ex) { error = ex; }
+                Post(delegate
+                {
+                    StartupBusy = false;
+                    if (error != null)
+                    {
+                        StartupItem.Enabled = true;
+                        Tell("Could not " + (want ? "turn on" : "turn off") + " Start with Windows:\n" + error.Message);
+                        return;
+                    }
+                    ShowStartup(want);
+                });
+            });
         }
 
         // ---- help menu ----
 
         void BuildHelpMenu()
         {
-            helpMenu.Renderer = new ToolStripProfessionalRenderer(new DarkColors());
-            helpMenu.BackColor = Theme.Card;
-            helpMenu.ForeColor = Theme.Text;
-            helpMenu.Font = Theme.Ui(9.5f);
             updateItem = new ToolStripMenuItem("Check for updates", null, delegate
             {
                 if (pendingRelease != null) AskAndUpdate(pendingRelease); else CheckForUpdate(true);

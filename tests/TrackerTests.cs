@@ -42,6 +42,10 @@ static class TrackerTests
         MainForm.Tell = delegate(string t) { lock (told) told.Add(t); };
         MainForm.Confirm = delegate(string t) { lock (told) told.Add(t); return false; };
         MainForm.OpenPage = delegate(string u) { lock (told) told.Add("open " + u); };
+        // Start with Windows: a pretend task, never a real one
+        MainForm.StartupIsOn = delegate { return fakeStartup; };
+        MainForm.SetStartup = delegate(bool on) { if (startupFails) throw new IOException("Access is denied."); fakeStartup = on; };
+        MainForm.RepairStartup = delegate { };
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
 
@@ -62,6 +66,7 @@ static class TrackerTests
     }
 
     static readonly List<string> told = new List<string>();
+    static volatile bool fakeStartup, startupFails;
 
     static void RunAll()
     {
@@ -75,6 +80,7 @@ static class TrackerTests
             Step("pages", TestPages);
             Step("small window", TestSmallWindow);
             Step("updates", TestUpdates);
+            Step("start with Windows", TestStartupTask);
             Check("focus", "the tests never took the foreground", QuietWindows.ForegroundHits == 0 && !QuietWindows.ForegroundIsSelf(),
                   string.Join("; ", QuietWindows.ForegroundLog.ToArray()));
         }
@@ -254,6 +260,55 @@ static class TrackerTests
             lock (told) said = told.Count > 0 ? told[0] : "";
             Check("updates", "the same version says it is the latest", said.StartsWith("You have the latest version"), said);
         }
+    }
+
+    static void TestStartupTask()
+    {
+        // the task's XML: valid, elevated, at sign-in, the exe path escaped
+        string xml = Startup.TaskXml(@"C:\A & B\BBSystemTracker.exe", @"PC\some user");
+        System.Xml.XmlDocument doc = new System.Xml.XmlDocument();
+        bool parses = true;
+        try { doc.LoadXml(xml.Substring(xml.IndexOf("<Task", StringComparison.Ordinal))); } catch (System.Xml.XmlException) { parses = false; }
+        Check("startup", "task XML is valid", parses, "");
+        Check("startup", "task runs elevated at sign-in, minimized",
+              parses && doc.InnerXml.Contains("<RunLevel>HighestAvailable</RunLevel>") && doc.InnerXml.Contains("<LogonTrigger>") &&
+              doc.InnerXml.Contains("<Arguments>/minimized</Arguments>"), "");
+        Check("startup", "task command keeps the path", parses && doc.GetElementsByTagName("Command")[0].InnerText == "\"C:\\A & B\\BBSystemTracker.exe\"",
+              parses ? doc.GetElementsByTagName("Command")[0].InnerText : "");
+        // a task that doesn't exist reads as off (a read-only query, under a test name)
+        string realName = Startup.TaskName;
+        Startup.TaskName = "BBSystemTrackerTest-" + Guid.NewGuid().ToString("N");
+        Stopwatch sw = Stopwatch.StartNew();
+        bool on = Startup.IsOn();
+        Check("startup", "a missing task reads as off", !on && Startup.TaskExe() == null, sw.ElapsedMilliseconds + " ms for the query");
+        Startup.TaskName = realName;
+
+        // the menu item, with a pretend task
+        WaitFor(delegate { return Ui(delegate { return form.StartupItem.Enabled; }); }, 5000);
+        Check("startup", "menu item ready and off", Ui(delegate { return form.StartupItem.Enabled && !form.StartupItem.Checked; }), "");
+        if (!Native.IsAdmin())
+        {
+            lock (told) told.Clear();
+            Ui(delegate { form.ToggleStartup(); });
+            string said;
+            lock (told) said = told.Count > 0 ? told[0] : "";
+            Check("startup", "without admin rights it says so", said.Contains("administrator") && !fakeStartup, said);
+        }
+        // as administrator (pretend): on, then a failure to turn it off
+        typeof(MainForm).GetField("admin", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).SetValue(form, true);
+        Ui(delegate { form.ToggleStartup(); });
+        WaitFor(delegate { return Ui(delegate { return form.StartupItem.Checked; }); }, 3000);
+        Check("startup", "turning it on checks the item and notes it", Ui(delegate { return form.StartupItem.Checked; }) && fakeStartup &&
+              Ui(delegate { return Settings.Get("startup"); }) == "on", "");
+        startupFails = true;
+        lock (told) told.Clear();
+        Ui(delegate { form.ToggleStartup(); });
+        WaitFor(delegate { lock (told) return told.Count > 0; }, 3000);
+        string msg;
+        lock (told) msg = told.Count > 0 ? told[0] : "";
+        Check("startup", "a failure says why and leaves it on", msg.StartsWith("Could not turn off") && msg.Contains("Access is denied") &&
+              Ui(delegate { return form.StartupItem.Checked && form.StartupItem.Enabled; }), msg);
+        startupFails = false;
     }
 
     // ---- helpers ----

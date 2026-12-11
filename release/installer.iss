@@ -80,6 +80,33 @@ end;
 
 // ---- the app's own additions go below this line (Pascal here: comments are // or { }) ----
 
+// ---- Start with Windows ----
+// The app's "Start with Windows" is a Task Scheduler task that runs it as administrator. Deleting
+// it needs admin rights, so when it exists (or the app's settings say it was on), the uninstaller
+// asks Windows for them once to delete it.
+const
+  StartupTask = 'BarkBark System Tracker';
+
+function StartupTaskMayExist: Boolean;
+var
+  Code: Integer;
+  Lines: TArrayOfString;
+  I: Integer;
+begin
+  Result := Exec(ExpandConstant('{sys}\schtasks.exe'), '/Query /TN "' + StartupTask + '"', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+  if (not Result) and LoadStringsFromFile(ExpandConstant('{localappdata}\BBSystemTracker\settings.txt'), Lines) then
+    for I := 0 to GetArrayLength(Lines) - 1 do
+      if CompareText(Trim(Lines[I]), 'startup=on') = 0 then Result := True;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code: Integer;
+begin
+  if (CurUninstallStep = usUninstall) and StartupTaskMayExist then
+    ShellExec('runas', ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "' + StartupTask + '" /F', '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
 // ---- PawnIO ----
 // The sensor library reads the CPU, chipset and disks through the PawnIO driver (namazso). When it
 // isn't installed, the Tasks page offers it: its official setup is downloaded from its GitHub

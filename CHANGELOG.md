@@ -14,4 +14,5 @@ app's update box shows as "What's new").
 - **PC uptime** in the header.
 - **Runs as administrator,** so CPU temperatures, fans and disks can be read.
 - **Updates itself** from GitHub releases (Help > Check for updates).
+- **Start with Windows** (Options menu): starts minimized when you sign in, as administrator, with no UAC prompt.
 - **The installer offers to install the PawnIO driver** when it's missing (needed for CPU temperatures, fans and disks).
