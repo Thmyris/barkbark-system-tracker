@@ -38,6 +38,7 @@ namespace BarkBarkTracker
         readonly Header header;
         readonly TabBar tabs;
         readonly Panel overviewPage;
+        internal Panel overviewPageForTests { get { return overviewPage; } }
         internal readonly Dashboard Dash;
         internal readonly DataGridView SensorGrid, DeviceGrid, AppGrid, LogGrid;
         readonly Control[] pages;
@@ -73,7 +74,7 @@ namespace BarkBarkTracker
             LogGrid = MakeGrid(new[] { "Time", "What", "Device", "Where" }, new[] { 14, 18, 36, 32 });
             DeviceGrid.CellPainting += PaintBatteryCell;
             DeviceGrid.ShowCellToolTips = true;
-            AppGrid = MakeGrid(new[] { "App", "Processes", "Download", "Upload", "Memory", "Received", "Sent" }, new[] { 30, 10, 12, 12, 12, 12, 12 });
+            AppGrid = MakeGrid(new[] { "App", "Processes", "Download", "Upload", "Memory", "Video memory", "Received", "Sent" }, new[] { 26, 9, 11, 11, 11, 12, 10, 10 });
             foreach (DataGridViewColumn c in AppGrid.Columns) c.SortMode = DataGridViewColumnSortMode.Programmatic;   // the arrow; sorting is ours
             AppGrid.ColumnHeaderMouseClick += delegate(object o, DataGridViewCellMouseEventArgs e) { SortApps(e.ColumnIndex); };
 
@@ -259,8 +260,9 @@ namespace BarkBarkTracker
             netCard = new Card { Key = "net", Title = "Network", Subtitle = "All adapters", Accent = Theme.Net, Graph = netDown, Graph2 = netUp, Graph2Color = Theme.Cpu, GraphScale = 0, Big = "–", BigNote = "down" };
             diskCard = new Card { Key = "disk", Title = "Disks", Accent = Theme.Disk };
             batteryCard = new Card { Key = "battery", Title = "Batteries", Subtitle = "Peripherals", Accent = Theme.Good, Empty = "Looking for devices..." };
-            netAppsCard = new Card { Key = "netapps", Title = "Network by app", Subtitle = "Right now", Accent = Theme.Net, Empty = "Starting..." };
-            memAppsCard = new Card { Key = "memapps", Title = "Memory by app", Subtitle = "Largest", Accent = Theme.Ram, Empty = "Starting..." };
+            netAppsCard = new Card { Key = "netapps", Title = "Network by app", Subtitle = "Top 3, last 3 minutes", Accent = Theme.Net, Empty = "Starting...", Under = netCard };
+            memAppsCard = new Card { Key = "memapps", Title = "Memory by app", Subtitle = "Top 3, last 3 minutes", Accent = Theme.Ram, Empty = "Starting...", Under = ramCard };
+            vramAppsCard = new Card { Key = "vramapps", Title = "Video memory by app", Subtitle = "Top 3, last 3 minutes", Accent = Theme.Gpu, Empty = "Starting..." };
             LayoutCards();
         }
 
@@ -268,11 +270,13 @@ namespace BarkBarkTracker
         {
             List<Card> list = new List<Card> { cpuCard };
             list.AddRange(gpuCards);
+            vramAppsCard.Under = gpuCards.Count > 0 ? gpuCards[0] : null;   // the main graphics card
+            list.Add(vramAppsCard);
             list.Add(ramCard);
+            list.Add(memAppsCard);
             list.Add(batteryCard);
             list.Add(netCard);
             list.Add(netAppsCard);
-            list.Add(memAppsCard);
             if (diskCard.Meters.Count > 0 || diskCard.Facts.Count > 0) list.Add(diskCard);
             Dash.SetCards(list);
             FitDashboard();
@@ -283,6 +287,7 @@ namespace BarkBarkTracker
         internal void OnSnapshot(Snapshot s)
         {
             last = s;
+            if (processMonitor != null) processMonitor.StartVideoMemory();   // after the first reading: see there
             bool relayout = false;
 
             // CPU
@@ -517,7 +522,7 @@ namespace BarkBarkTracker
         ProcessSnapshot lastApps;
         int appSort = -1;            // column; -1: by network, then memory
         bool appSortAsc;
-        Card netAppsCard, memAppsCard;
+        Card netAppsCard, memAppsCard, vramAppsCard;
 
         internal ProcessSnapshot LastApps { get { return lastApps; } }
 
@@ -541,30 +546,64 @@ namespace BarkBarkTracker
                 }
         }
 
+        // The cards show the top 3 by the last three minutes (recent seconds weigh most), with
+        // each app's figure right now.
+        internal readonly RecentRank NetRank = new RecentRank(), MemRank = new RecentRank(), VramRank = new RecentRank();
+        const int TopApps = 3;
+
         void FillAppCards()
         {
             if (netAppsCard == null || lastApps == null) return;
+            DateTime now = lastApps.Time == default(DateTime) ? DateTime.Now : lastApps.Time;
+            Dictionary<string, AppUsage> byName = new Dictionary<string, AppUsage>(StringComparer.OrdinalIgnoreCase);
+            foreach (AppUsage a in lastApps.Apps)
+            {
+                byName[a.Name] = a;
+                if (lastApps.NetworkAvailable && a.NetBps > 0) NetRank.Add(a.Name, a.NetBps, now);
+                if (a.MemBytes > 0) MemRank.Add(a.Name, a.MemBytes, now);
+                if (a.VramBytes > 0) VramRank.Add(a.Name, a.VramBytes, now);
+            }
+            NetRank.Prune(now); MemRank.Prune(now); VramRank.Prune(now);
+
             netAppsCard.Meters.Clear();
-            memAppsCard.Meters.Clear();
-            List<AppUsage> apps = new List<AppUsage>(lastApps.Apps);
             if (lastApps.NetworkAvailable)
             {
-                apps.Sort(delegate(AppUsage a, AppUsage b) { return b.NetBps.CompareTo(a.NetBps); });
-                float top = apps.Count > 0 ? Math.Max(apps[0].NetBps, 1) : 1;
-                for (int i = 0; i < apps.Count && i < 5 && apps[i].NetBps >= 1; i++)
-                    netAppsCard.Meters.Add(new Meter(apps[i].Name, apps[i].NetBps / top,
-                        "↓ " + Fmt.Rate(apps[i].DownBps) + "   ↑ " + Fmt.Rate(apps[i].UpBps), Theme.Net));
-                netAppsCard.Empty = "No app is using the network.";
+                List<AppUsage> top = Pick(NetRank.Top(TopApps, now), byName);
+                float most = 1;
+                foreach (AppUsage a in top) most = Math.Max(most, a.NetBps);
+                foreach (AppUsage a in top)
+                    netAppsCard.Meters.Add(new Meter(a.Name, a.NetBps / most, "↓ " + Fmt.Rate(a.DownBps) + "   ↑ " + Fmt.Rate(a.UpBps), Theme.Net));
+                netAppsCard.Empty = "No app used the network in the last 3 minutes.";
             }
             else netAppsCard.Empty = "Per-app network use " + (lastApps.NetworkError.Length > 0 ? lastApps.NetworkError : "is not available") + ".";
-            apps.Sort(delegate(AppUsage a, AppUsage b) { return b.MemBytes.CompareTo(a.MemBytes); });
-            double total = last != null && last.RamTotalGb.HasValue ? last.RamTotalGb.Value * 1024.0 * 1024 * 1024 : 0;
-            for (int i = 0; i < apps.Count && i < 5; i++)
-                memAppsCard.Meters.Add(new Meter(apps[i].Name + (apps[i].Count > 1 ? "  ×" + apps[i].Count : ""),
-                    total > 0 ? (float)(apps[i].MemBytes / total) : (float?)null, Fmt.Bytes(apps[i].MemBytes), Theme.Ram));
+
+            memAppsCard.Meters.Clear();
+            double ram = last != null && last.RamTotalGb.HasValue ? last.RamTotalGb.Value * 1024.0 * 1024 * 1024 : 0;
+            foreach (AppUsage a in Pick(MemRank.Top(TopApps, now), byName))
+                memAppsCard.Meters.Add(new Meter(Counted(a), ram > 0 ? (float)(a.MemBytes / ram) : (float?)null, Fmt.Bytes(a.MemBytes), Theme.Ram));
+
+            vramAppsCard.Meters.Clear();
+            double vram = last != null && last.Gpus.Count > 0 && last.Gpus[0].VramTotalMb.HasValue ? last.Gpus[0].VramTotalMb.Value * 1024.0 * 1024 : 0;
+            foreach (AppUsage a in Pick(VramRank.Top(TopApps, now), byName))
+                vramAppsCard.Meters.Add(new Meter(Counted(a), vram > 0 ? (float)Math.Min(1, a.VramBytes / vram) : (float?)null, Fmt.Bytes(a.VramBytes), Theme.Gpu));
+            vramAppsCard.Empty = "No app used video memory in the last 3 minutes.";
             Dash.Relayout();
             Dash.Invalidate();
         }
+
+        // The ranked apps with their figures now; an app that has ended shows as nothing now.
+        static List<AppUsage> Pick(List<string> names, Dictionary<string, AppUsage> byName)
+        {
+            List<AppUsage> list = new List<AppUsage>();
+            foreach (string n in names)
+            {
+                AppUsage a;
+                list.Add(byName.TryGetValue(n, out a) ? a : new AppUsage { Name = n });
+            }
+            return list;
+        }
+
+        static string Counted(AppUsage a) { return a.Name + (a.Count > 1 ? "  ×" + a.Count : ""); }
 
         void SortApps(int column)
         {
@@ -589,8 +628,9 @@ namespace BarkBarkTracker
                     case 2: r = a.DownBps.CompareTo(b.DownBps); break;
                     case 3: r = a.UpBps.CompareTo(b.UpBps); break;
                     case 4: r = a.MemBytes.CompareTo(b.MemBytes); break;
-                    case 5: r = a.TotalDown.CompareTo(b.TotalDown); break;
-                    case 6: r = a.TotalUp.CompareTo(b.TotalUp); break;
+                    case 5: r = a.VramBytes.CompareTo(b.VramBytes); break;
+                    case 6: r = a.TotalDown.CompareTo(b.TotalDown); break;
+                    case 7: r = a.TotalUp.CompareTo(b.TotalUp); break;
                     default:
                         r = a.NetBps.CompareTo(b.NetBps);
                         if (r == 0) r = a.MemBytes.CompareTo(b.MemBytes);
@@ -612,7 +652,7 @@ namespace BarkBarkTracker
                 object[] cells =
                 {
                     a.Name, a.Count, net ? Fmt.Rate(a.DownBps) : "–", net ? Fmt.Rate(a.UpBps) : "–", Fmt.Bytes(a.MemBytes),
-                    net ? Fmt.Bytes(a.TotalDown) : "–", net ? Fmt.Bytes(a.TotalUp) : "–"
+                    a.VramBytes > 0 ? Fmt.Bytes(a.VramBytes) : "–", net ? Fmt.Bytes(a.TotalDown) : "–", net ? Fmt.Bytes(a.TotalUp) : "–"
                 };
                 if (i >= AppGrid.Rows.Count) AppGrid.Rows.Add(cells);
                 DataGridViewRow row = AppGrid.Rows[i];

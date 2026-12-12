@@ -20,6 +20,7 @@ namespace BarkBarkTracker
         public int Count;                     // processes
         public float DownBps, UpBps;          // this second
         public long MemBytes;                 // private working set, all its processes
+        public long VramBytes;                // video memory (dedicated), all graphics cards
         public long TotalDown, TotalUp;       // since the tracker started
         public float NetBps { get { return DownBps + UpBps; } }
     }
@@ -51,6 +52,63 @@ namespace BarkBarkTracker
 
         public void Start() { thread.Start(); }
 
+        // Started once the first sensor reading is in: Windows' first read of these counters takes
+        // seconds and would hold up the sensors, which read performance counters too.
+        public void StartVideoMemory()
+        {
+            if (vramStarted) return;
+            vramStarted = true;
+            new Thread(VramLoop) { IsBackground = true, Name = "video memory" }.Start();
+        }
+
+        bool vramStarted;
+
+        // Video memory per process: Windows' "GPU Process Memory" counters. The first read takes a few
+        // seconds (Windows loads the counters), so it runs here, beside the rest.
+        Dictionary<int, long> vram = new Dictionary<int, long>();
+
+        void VramLoop()
+        {
+            System.Diagnostics.PerformanceCounterCategory cat;
+            try { cat = new System.Diagnostics.PerformanceCounterCategory("GPU Process Memory"); }
+            catch (Exception ex) { Log.Write("Video memory per app: " + ex.Message); return; }
+            while (!stop)
+            {
+                try
+                {
+                    Dictionary<int, long> now = VramOf(cat.ReadCategory());
+                    lock (wake) vram = now;
+                }
+                catch (Exception ex) { Log.Write("Video memory per app: " + ex.Message); wake.WaitOne(10000); }
+                wake.WaitOne(IntervalMs);
+            }
+        }
+
+        // Instances are "pid_1234_luid_0x..._phys_0", one per process and graphics card.
+        internal static Dictionary<int, long> VramOf(System.Diagnostics.InstanceDataCollectionCollection data)
+        {
+            Dictionary<int, long> d = new Dictionary<int, long>();
+            System.Diagnostics.InstanceDataCollection ded = data["Dedicated Usage"];
+            if (ded == null) return d;
+            foreach (System.Diagnostics.InstanceData i in ded.Values)
+            {
+                int pid = PidOf(i.InstanceName);
+                if (pid <= 0) continue;
+                long v;
+                d.TryGetValue(pid, out v);
+                d[pid] = v + i.RawValue;
+            }
+            return d;
+        }
+
+        internal static int PidOf(string instance)
+        {
+            if (instance == null || !instance.StartsWith("pid_", StringComparison.OrdinalIgnoreCase)) return 0;
+            int end = instance.IndexOf('_', 4);
+            int pid;
+            return int.TryParse(end > 4 ? instance.Substring(4, end - 4) : instance.Substring(4), out pid) ? pid : 0;
+        }
+
         void Loop()
         {
             net = new NetTrace();
@@ -63,7 +121,9 @@ namespace BarkBarkTracker
                 {
                     double secs = Math.Max(0.2, (DateTime.UtcNow - last).TotalSeconds);
                     last = DateTime.UtcNow;
-                    ProcessSnapshot s = Build(ProcessList.Read(), net.Take(), secs);
+                    Dictionary<int, long> v;
+                    lock (wake) v = vram;
+                    ProcessSnapshot s = Build(ProcessList.Read(), net.Take(), secs, v);
                     s.NetworkAvailable = net.Running;
                     s.NetworkError = net.Error;
                     if (Updated != null && !stop) Updated(s);
@@ -77,6 +137,11 @@ namespace BarkBarkTracker
         // Groups processes and their traffic by exe name.
         internal ProcessSnapshot Build(List<ProcInfo> procs, Dictionary<int, long[]> traffic, double secs)
         {
+            return Build(procs, traffic, secs, null);
+        }
+
+        internal ProcessSnapshot Build(List<ProcInfo> procs, Dictionary<int, long[]> traffic, double secs, Dictionary<int, long> vramByPid)
+        {
             ProcessSnapshot s = new ProcessSnapshot { Time = DateTime.Now };
             Dictionary<string, AppUsage> byName = new Dictionary<string, AppUsage>(StringComparer.OrdinalIgnoreCase);
             Dictionary<int, string> names = new Dictionary<int, string>();
@@ -86,6 +151,8 @@ namespace BarkBarkTracker
                 AppUsage a = Get(byName, p.Name);
                 a.Count++;
                 a.MemBytes += p.PrivateBytes;
+                long v;
+                if (vramByPid != null && vramByPid.TryGetValue(p.Pid, out v)) a.VramBytes += v;
             }
             foreach (KeyValuePair<int, long[]> t in traffic)
             {
@@ -122,6 +189,71 @@ namespace BarkBarkTracker
             stop = true;
             wake.Set();
             if (thread.IsAlive) thread.Join(3000);
+        }
+    }
+
+    // Ranks apps by their last three minutes: every second's figure counts, the recent ones most
+    // (weight e^(-age/60 s): now 1, a minute ago 0.37, three minutes ago 0.05). So an app that was busy
+    // all along stays ahead of a short spike, and one that just went quiet slides down soon.
+    public sealed class RecentRank
+    {
+        public static readonly TimeSpan Window = TimeSpan.FromMinutes(3);
+        public static double HalfLifeSeconds = 60;   // the decay's time constant
+
+        readonly Dictionary<string, Queue<KeyValuePair<DateTime, double>>> seen =
+            new Dictionary<string, Queue<KeyValuePair<DateTime, double>>>(StringComparer.OrdinalIgnoreCase);
+
+        public void Add(string app, double value, DateTime now)
+        {
+            Queue<KeyValuePair<DateTime, double>> q;
+            if (!seen.TryGetValue(app, out q)) seen[app] = q = new Queue<KeyValuePair<DateTime, double>>();
+            q.Enqueue(new KeyValuePair<DateTime, double>(now, value));
+        }
+
+        // Drops figures older than the window, and apps with none left.
+        public void Clear() { seen.Clear(); }
+
+        public void Prune(DateTime now)
+        {
+            List<string> empty = new List<string>();
+            foreach (KeyValuePair<string, Queue<KeyValuePair<DateTime, double>>> kv in seen)
+            {
+                while (kv.Value.Count > 0 && now - kv.Value.Peek().Key > Window) kv.Value.Dequeue();
+                if (kv.Value.Count == 0) empty.Add(kv.Key);
+            }
+            foreach (string e in empty) seen.Remove(e);
+        }
+
+        public double Score(string app, DateTime now)
+        {
+            Queue<KeyValuePair<DateTime, double>> q;
+            if (!seen.TryGetValue(app, out q)) return 0;
+            double s = 0;
+            foreach (KeyValuePair<DateTime, double> p in q)
+            {
+                double age = (now - p.Key).TotalSeconds;
+                if (age <= Window.TotalSeconds) s += p.Value * Math.Exp(-age / HalfLifeSeconds);
+            }
+            return s;
+        }
+
+        // The top apps by score (apps with no score left out).
+        public List<string> Top(int n, DateTime now)
+        {
+            List<KeyValuePair<string, double>> all = new List<KeyValuePair<string, double>>();
+            foreach (string app in seen.Keys)
+            {
+                double s = Score(app, now);
+                if (s > 0) all.Add(new KeyValuePair<string, double>(app, s));
+            }
+            all.Sort(delegate(KeyValuePair<string, double> a, KeyValuePair<string, double> b)
+            {
+                int r = b.Value.CompareTo(a.Value);
+                return r != 0 ? r : string.Compare(a.Key, b.Key, StringComparison.OrdinalIgnoreCase);
+            });
+            List<string> top = new List<string>();
+            for (int i = 0; i < all.Count && i < n; i++) top.Add(all[i].Key);
+            return top;
         }
     }
 
@@ -209,6 +341,7 @@ namespace BarkBarkTracker
 
         public void Start()
         {
+            if (!Native.IsAdmin()) { Error = "needs administrator"; return; }
             IntPtr props = Props();
             try
             {

@@ -62,6 +62,7 @@ namespace BarkBarkTracker
         public List<Fact> Facts = new List<Fact>();
         public List<Meter> Meters = new List<Meter>();
         public string Empty = "";              // shown when there is nothing else
+        public Card Under;                     // placed right below this card, in its column
     }
 
     public sealed class Dashboard : Control
@@ -95,6 +96,13 @@ namespace BarkBarkTracker
 
         int Pad { get { return Theme.Px(14); } }
 
+        // Where a card is drawn (empty when it isn't shown).
+        public Rectangle BoxOf(Card c)
+        {
+            int i = cards.IndexOf(c);
+            return i >= 0 && i < boxes.Count ? boxes[i] : Rectangle.Empty;
+        }
+
         public void Relayout()
         {
             boxes.Clear();
@@ -104,14 +112,24 @@ namespace BarkBarkTracker
             int cw = (width - pad * (cols + 1)) / cols;
             int[] colY = new int[cols];
             for (int i = 0; i < cols; i++) colY[i] = pad;
-            foreach (Card c in cards)
+            Rectangle[] at = new Rectangle[cards.Count];
+            for (int k = 0; k < cards.Count; k++)
             {
+                Card c = cards[k];
+                if (c.Under != null && cards.Contains(c.Under)) continue;   // goes with the card it belongs under
+                // the card and the cards that belong under it, as one block in the shortest column
+                List<int> block = new List<int> { k };
+                for (int j = 0; j < cards.Count; j++) if (cards[j].Under == c) block.Add(j);
                 int best = 0;
                 for (int i = 1; i < cols; i++) if (colY[i] < colY[best]) best = i;
-                int h = HeightOf(c, cw);
-                boxes.Add(new Rectangle(pad + best * (cw + pad), colY[best], cw, h));
-                colY[best] += h + pad;
+                foreach (int j in block)
+                {
+                    int h = HeightOf(cards[j], cw);
+                    at[j] = new Rectangle(pad + best * (cw + pad), colY[best], cw, h);
+                    colY[best] += h + pad;
+                }
             }
+            boxes.AddRange(at);
             int total = pad;
             foreach (int y in colY) total = Math.Max(total, y);
             if (Height != total) Height = total;

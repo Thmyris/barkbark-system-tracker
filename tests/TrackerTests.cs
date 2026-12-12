@@ -543,36 +543,104 @@ static class TrackerTests
         Check("alerts", "the dialog sets the rule", Ui(delegate { return form.Alerts.DownMBps == 2 && form.Alerts.UpMBps == 0 && form.Alerts.Seconds == 1; }) &&
               Settings.Get("alert.down") == "2", "");
         ProcessSnapshot fake = new ProcessSnapshot { NetworkAvailable = true };
-        fake.Apps.Add(new AppUsage { Name = "steam.exe", Count = 3, DownBps = 24.6f * 1024 * 1024, UpBps = 40 * 1024, MemBytes = 412L << 20, TotalDown = 9L << 30, TotalUp = 120L << 20 });
-        fake.Apps.Add(new AppUsage { Name = "chrome.exe", Count = 31, DownBps = 310 * 1024, UpBps = 22 * 1024, MemBytes = 3100L << 20, TotalDown = 1400L << 20, TotalUp = 90L << 20 });
-        fake.Apps.Add(new AppUsage { Name = "Discord.exe", Count = 6, DownBps = 18 * 1024, UpBps = 9 * 1024, MemBytes = 640L << 20, TotalDown = 80L << 20, TotalUp = 30L << 20 });
-        fake.Apps.Add(new AppUsage { Name = "explorer.exe", Count = 1, MemBytes = 150L << 20 });
+        fake.Apps.Add(new AppUsage { Name = "steam.exe", Count = 3, DownBps = 24.6f * 1024 * 1024, UpBps = 40 * 1024, MemBytes = 412L << 20, VramBytes = 180L << 20, TotalDown = 9L << 30, TotalUp = 120L << 20 });
+        fake.Apps.Add(new AppUsage { Name = "chrome.exe", Count = 31, DownBps = 310 * 1024, UpBps = 22 * 1024, MemBytes = 3100L << 20, VramBytes = 620L << 20, TotalDown = 1400L << 20, TotalUp = 90L << 20 });
+        fake.Apps.Add(new AppUsage { Name = "Discord.exe", Count = 6, DownBps = 18 * 1024, UpBps = 9 * 1024, MemBytes = 640L << 20, VramBytes = 240L << 20, TotalDown = 80L << 20, TotalUp = 30L << 20 });
+        fake.Apps.Add(new AppUsage { Name = "explorer.exe", Count = 1, MemBytes = 150L << 20, VramBytes = 90L << 20 });
+        fake.Apps.Add(new AppUsage { Name = "dwm.exe", Count = 1, MemBytes = 120L << 20, VramBytes = 300L << 20, UpBps = 1 });
+        string[] overview = null;
+        bool placed = false;
         Ui(delegate
         {
             form.Size = new Size(1180, 780);
+            form.NetRank.Clear(); form.MemRank.Clear(); form.VramRank.Clear();   // only the made-up figures
             form.OnApps(fake);
             SelectTab(3);
             Picture("apps");
             SelectTab(0);
+            form.overviewPageForTests.AutoScrollPosition = new Point(0, 0);
             Picture("overview-apps");
+            using (Bitmap full = new Bitmap(form.Dash.Width, form.Dash.Height)) { form.Dash.DrawToBitmap(full, new Rectangle(Point.Empty, form.Dash.Size)); full.Save(Path.Combine(outDir, "overview-full.png")); }
+            overview = new string[3];
+            string[] keys = { "netapps", "memapps", "vramapps" };
+            for (int k = 0; k < 3; k++)
+            {
+                Card c = new List<Card>(form.Dash.Cards).Find(delegate(Card x) { return x.Key == keys[k]; });
+                overview[k] = c == null ? "missing" : string.Join(", ", c.Meters.ConvertAll(delegate(Meter mt) { return mt.Label + " " + mt.Text; }).ToArray());
+            }
+            // each one right below its counterpart, in the same column
+            placed = true;
+            foreach (string[] pair in new[] { new[] { "net", "netapps" }, new[] { "ram", "memapps" }, new[] { "gpu0", "vramapps" } })
+            {
+                Card a = new List<Card>(form.Dash.Cards).Find(delegate(Card x) { return x.Key == pair[0]; });
+                Card b = new List<Card>(form.Dash.Cards).Find(delegate(Card x) { return x.Key == pair[1]; });
+                if (a == null || b == null) { placed = false; continue; }
+                Rectangle ra = form.Dash.BoxOf(a), rb = form.Dash.BoxOf(b);
+                if (rb.X != ra.X || rb.Y <= ra.Bottom || rb.Y - ra.Bottom > Theme.Px(20)) placed = false;
+            }
         });
+        Check("apps", "overview: each by-app card right below its counterpart", placed, "");
+        Check("apps", "overview: top 3 network", overview[0].StartsWith("steam.exe") && overview[0].Split(',').Length >= 3 && !overview[0].Contains("dwm"), overview[0]);
+        Check("apps", "overview: top 3 memory", overview[1].StartsWith("chrome.exe  ×31 3.0 GB") && overview[1].Split(',').Length == 3 && !overview[1].Contains("explorer"), overview[1]);
+        Check("apps", "overview: top 3 video memory", overview[2].StartsWith("chrome.exe  ×31 620 MB, dwm.exe 300 MB, Discord.exe") && overview[2].Split(',').Length == 3, overview[2]);
         Check("alerts", "an app over the limit shows the alert, and the log says so", shown.Count == 1 && shown[0].App == "steam.exe" &&
               Ui(delegate { return LogText(); }).Contains("Bandwidth alert|steam.exe"), shown.Count + " shown");
         string firstRow = Ui(delegate { return form.AppGrid.Rows.Count > 0 ? form.AppGrid.Rows[0].Cells[0].Value as string : ""; });
-        Check("apps", "Apps page: the busiest app first", firstRow == "steam.exe" && Ui(delegate { return form.AppGrid.Rows.Count; }) == 4, firstRow);
+        Check("apps", "Apps page: the busiest app first", firstRow == "steam.exe" && Ui(delegate { return form.AppGrid.Rows.Count; }) == 5, firstRow);
         typeof(MainForm).GetMethod("SortApps", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(form, new object[] { 4 });
         firstRow = Ui(delegate { return form.AppGrid.Rows[0].Cells[0].Value as string; });
         Check("apps", "sorting by memory puts the largest first", firstRow == "chrome.exe", firstRow);
-        Card memCard = Ui(delegate { return new List<Card>(form.Dash.Cards).Find(delegate(Card c) { return c.Key == "memapps"; }); });
-        Card netCard = Ui(delegate { return new List<Card>(form.Dash.Cards).Find(delegate(Card c) { return c.Key == "netapps"; }); });
-        Check("apps", "overview: memory and network by app", memCard != null && memCard.Meters.Count == 4 && memCard.Meters[0].Label.StartsWith("chrome.exe") &&
-              netCard != null && netCard.Meters.Count == 3 && netCard.Meters[0].Label == "steam.exe", "");
+        string vramCell = Ui(delegate
+        {
+            foreach (DataGridViewRow r in form.AppGrid.Rows) if ((string)r.Cells[0].Value == "dwm.exe") return r.Cells[5].Value as string;
+            return "";
+        });
+        Check("apps", "Apps page shows video memory", vramCell == "300 MB", vramCell);
+
+        // ranking by the last three minutes, recent seconds weighing most
+        RecentRank rank = new RecentRank();
+        DateTime t0 = new DateTime(2026, 12, 12, 12, 0, 0);
+        for (int sec = 0; sec < 180; sec++)
+        {
+            DateTime at = t0.AddSeconds(sec);
+            rank.Add("steady.exe", 100, at);                           // 100 every second
+            if (sec >= 170) rank.Add("spike.exe", 300, at);            // a short burst just now
+            if (sec < 60) rank.Add("earlier.exe", 400, at);            // 4x as busy, then quiet for two minutes
+        }
+        DateTime end = t0.AddSeconds(179);
+        rank.Prune(end);
+        List<string> order = rank.Top(3, end);
+        Check("apps", "a steady app outranks a short burst; one quiet for minutes slides down",
+              string.Join(",", order.ToArray()) == "steady.exe,spike.exe,earlier.exe", string.Join(",", order.ToArray()));
+        rank.Prune(end.AddSeconds(125));
+        Check("apps", "after three minutes of nothing an app is gone", !rank.Top(3, end.AddSeconds(125)).Contains("earlier.exe") &&
+              rank.Top(3, end.AddSeconds(125)).Contains("spike.exe"), string.Join(",", rank.Top(3, end.AddSeconds(125)).ToArray()));
+
+        // video memory per process: counter instance names, grouped by app
+        Check("apps", "video memory counter names give the process", ProcessMonitor.PidOf("pid_1964_luid_0x00000000_0x000129FA_phys_0") == 1964 &&
+              ProcessMonitor.PidOf("_Total") == 0, "");
+        ProcessSnapshot vs = new ProcessMonitor().Build(new List<ProcInfo>
+        {
+            new ProcInfo { Pid = 1, Name = "game.exe", PrivateBytes = 1 }, new ProcInfo { Pid = 2, Name = "game.exe", PrivateBytes = 1 }
+        }, new Dictionary<int, long[]>(), 1, new Dictionary<int, long> { { 1, 500L << 20 }, { 2, 100L << 20 }, { 9, 1L << 30 } });
+        Check("apps", "video memory added up per app", UsageOf(vs, "game.exe").VramBytes == 600L << 20, Fmt.Bytes(UsageOf(vs, "game.exe").VramBytes));
 
         // the real monitor reports within a second or so
         ProcessSnapshot real = null;
         WaitFor(delegate { real = Ui(delegate { return form.LastApps; }); return real != null && real != fake; }, 3000);
         Check("apps", "the real list arrives every second", real != null && real != fake && real.Apps.Count > 10,
               real != null ? real.Apps.Count + " apps; network: " + (real.NetworkAvailable ? "on" : real.NetworkError) : "nothing");
+        // the real video memory figures (the first read takes Windows a few seconds)
+        Stopwatch vw = Stopwatch.StartNew();
+        AppUsage vtop = null;
+        WaitFor(delegate
+        {
+            ProcessSnapshot r = Ui(delegate { return form.LastApps; });
+            vtop = null;
+            if (r != null) foreach (AppUsage a in r.Apps) if (a.VramBytes > 0 && (vtop == null || a.VramBytes > vtop.VramBytes)) vtop = a;
+            return vtop != null;
+        }, 15000);
+        Check("apps", "real video memory per app arrives", vtop != null, vw.ElapsedMilliseconds + " ms; most: " + (vtop != null ? vtop.Name + " " + Fmt.Bytes(vtop.VramBytes) : "none"));
         Ui(delegate { form.Alerts.DownMBps = 0; });
         TestAppRules();
     }

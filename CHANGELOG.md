@@ -6,6 +6,9 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.2)
 
+- **Video memory by app:** a card under the graphics card, and a column on the Apps page.
+- **"By app" cards sit right under their counterparts** (network, memory, video memory) and show the top 3, ranked by the last 3 minutes with the most recent counting most.
+
 ## v0.2 (2026-12-12)
 
 - **Apps page:** which apps use the network (download, upload, totals) and the most memory, sortable by any column, with the top five of each on the overview. Network per app needs administrator.
