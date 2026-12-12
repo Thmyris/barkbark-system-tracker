@@ -4,7 +4,9 @@ What changed in each release. Newest first. "Unreleased" is everything
 since the last release; it becomes the next version's notes (which the
 app's update box shows as "What's new").
 
-## Unreleased (since v0.2)
+## Unreleased (since v0.21)
+
+## v0.21 (2026-12-12)
 
 - **Video memory by app:** a card under the graphics card, and a column on the Apps page.
 - **"By app" cards sit right under their counterparts** (network, memory, video memory) and show the top 3, ranked by the last 3 minutes with the most recent counting most.
