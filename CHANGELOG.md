@@ -4,7 +4,9 @@ What changed in each release. Newest first. "Unreleased" is everything
 since the last release; it becomes the next version's notes (which the
 app's update box shows as "What's new").
 
-## Unreleased (since v0.1)
+## Unreleased (since v0.2)
+
+## v0.2 (2026-12-12)
 
 - **Apps page:** which apps use the network (download, upload, totals) and the most memory, sortable by any column, with the top five of each on the overview. Network per app needs administrator.
 - **Bandwidth alerts** (Options menu): an error box pops up when any app downloads or uploads more than your limit for a few seconds. Right-click an app on the Apps page to give it its own limit, or never alert for it.

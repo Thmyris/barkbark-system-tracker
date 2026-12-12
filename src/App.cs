@@ -15,7 +15,7 @@ namespace BarkBarkTracker
     public static class App
     {
         public const string Name = "BarkBark System Tracker";
-        public const string Version = "0.1";
+        public const string Version = "0.2";
         public const string Short = "BBSystemTracker";
 
         // %LOCALAPPDATA%\BBSystemTracker: settings and log. Tests point it elsewhere.
