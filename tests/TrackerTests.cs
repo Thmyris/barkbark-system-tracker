@@ -703,6 +703,22 @@ static class TrackerTests
         };
         Ui(delegate { form.EditAlerts(); });
         Check("alerts", "Remove in the dialog drops an app's own rule", Ui(delegate { return form.Alerts.PerApp.Count == 2 && !form.Alerts.PerApp.ContainsKey("My App=v2.exe"); }), "");
+        // the overview's top 3: a click on an app's row opens its menu, and the row shows its rule
+        ProcessSnapshot busy = new ProcessSnapshot { NetworkAvailable = true };
+        busy.Apps.Add(new AppUsage { Name = "steam.exe", Count = 3, DownBps = 24.6f * 1024 * 1024 });
+        string atRow = Ui(delegate
+        {
+            form.OnApps(busy);   // the real list (no network without admin) would leave the card empty
+            Card c = new List<Card>(form.Dash.Cards).Find(delegate(Card x) { return x.Key == "netapps"; });
+            Meter steam = c == null ? null : c.Meters.Find(delegate(Meter mt) { return mt.Tag == "steam.exe"; });
+            if (steam == null) return "no steam row";
+            Rectangle r = form.Dash.BoxOf(c, steam);
+            Meter hit = form.Dash.MeterAt(new Point(r.X + r.Width / 2, r.Y + r.Height / 2));
+            return (hit == null ? "nothing" : hit.Tag) + " | " + steam.Label;
+        });
+        Check("alerts", "overview: clicking an app's row finds that app, and the row shows its own limit", atRow == "steam.exe | steam.exe  · alert ↓ 50 MB/s", atRow);
+        Ui(delegate { form.PrepareAppMenu("chrome.exe"); });
+        Check("alerts", "the menu names the app", Ui(delegate { return form.AppTitleItem.Text; }) == "chrome.exe · bandwidth alert", "");
         Ui(delegate { form.SetAppRule("steam.exe", null); });
         Check("alerts", "back to the rule for every app", Ui(delegate { return !form.Alerts.PerApp.ContainsKey("steam.exe"); }) &&
               Ui(delegate { return LogText(); }).Contains("Bandwidth alert for steam.exe"), "");

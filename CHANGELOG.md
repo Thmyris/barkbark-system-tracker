@@ -6,6 +6,8 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.21)
 
+- **Set an app's bandwidth alert from the Overview:** click an app in any "by app" card. The network card shows each app's own limit next to its name.
+
 ## v0.21 (2026-12-12)
 
 - **Video memory by app:** a card under the graphics card, and a column on the Apps page.

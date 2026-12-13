@@ -47,6 +47,7 @@ namespace BarkBarkTracker
         public float? Fraction;   // 0-1; null: no bar
         public Color Color;
         public bool Dim;          // a disconnected device's last known value
+        public string Tag;        // an app's name: the row can be clicked
         public Meter(string label, float? fraction, string text, Color color) { Label = label; Fraction = fraction; Text = text; Color = color; }
     }
 
@@ -101,6 +102,48 @@ namespace BarkBarkTracker
         {
             int i = cards.IndexOf(c);
             return i >= 0 && i < boxes.Count ? boxes[i] : Rectangle.Empty;
+        }
+
+        // The bar row under a point, if any.
+        public Meter MeterAt(Point p)
+        {
+            for (int i = 0; i < cards.Count && i < boxes.Count; i++)
+            {
+                if (!boxes[i].Contains(p)) continue;
+                Card c = cards[i];
+                Rectangle r = boxes[i];
+                int y = MetersTop(c, r);
+                for (int k = 0; k < c.Meters.Count; k++, y += MeterH)
+                    if (p.Y >= y && p.Y < y + MeterH) return c.Meters[k];
+            }
+            return null;
+        }
+
+        // Where a meter is drawn, for tests and menus.
+        public Rectangle BoxOf(Card c, Meter m)
+        {
+            Rectangle r = BoxOf(c);
+            int k = c.Meters.IndexOf(m);
+            if (r.IsEmpty || k < 0) return Rectangle.Empty;
+            int inset = Theme.Px(16);
+            return new Rectangle(r.X + inset, MetersTop(c, r) + k * MeterH, r.Width - 2 * inset, MeterH);
+        }
+
+        int MetersTop(Card c, Rectangle r)
+        {
+            int y = r.Y + HeaderH;
+            if (c.Big.Length > 0) y += BigH;
+            if (c.Graph != null) y += GraphH + Theme.Px(8);
+            if (c.Facts.Count > 0) y += ((c.Facts.Count + FactCols(r.Width) - 1) / FactCols(r.Width)) * FactH + Theme.Px(4);
+            return y;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            Meter m = MeterAt(e.Location);
+            Cursor want = m != null && m.Tag != null ? Cursors.Hand : Cursors.Default;
+            if (Cursor != want) Cursor = want;
         }
 
         public void Relayout()

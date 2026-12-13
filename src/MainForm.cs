@@ -260,7 +260,7 @@ namespace BarkBarkTracker
             netCard = new Card { Key = "net", Title = "Network", Subtitle = "All adapters", Accent = Theme.Net, Graph = netDown, Graph2 = netUp, Graph2Color = Theme.Cpu, GraphScale = 0, Big = "–", BigNote = "down" };
             diskCard = new Card { Key = "disk", Title = "Disks", Accent = Theme.Disk };
             batteryCard = new Card { Key = "battery", Title = "Batteries", Subtitle = "Peripherals", Accent = Theme.Good, Empty = "Looking for devices..." };
-            netAppsCard = new Card { Key = "netapps", Title = "Network by app", Subtitle = "Top 3, last 3 minutes", Accent = Theme.Net, Empty = "Starting...", Under = netCard };
+            netAppsCard = new Card { Key = "netapps", Title = "Network by app", Subtitle = "Top 3, last 3 min · click an app for alerts", Accent = Theme.Net, Empty = "Starting...", Under = netCard };
             memAppsCard = new Card { Key = "memapps", Title = "Memory by app", Subtitle = "Top 3, last 3 minutes", Accent = Theme.Ram, Empty = "Starting...", Under = ramCard };
             vramAppsCard = new Card { Key = "vramapps", Title = "Video memory by app", Subtitle = "Top 3, last 3 minutes", Accent = Theme.Gpu, Empty = "Starting..." };
             LayoutCards();
@@ -551,7 +551,8 @@ namespace BarkBarkTracker
         internal readonly RecentRank NetRank = new RecentRank(), MemRank = new RecentRank(), VramRank = new RecentRank();
         const int TopApps = 3;
 
-        void FillAppCards()
+        // newSample: a new reading to rank; false only redraws (an app's rule changed)
+        void FillAppCards(bool newSample = true)
         {
             if (netAppsCard == null || lastApps == null) return;
             DateTime now = lastApps.Time == default(DateTime) ? DateTime.Now : lastApps.Time;
@@ -559,6 +560,7 @@ namespace BarkBarkTracker
             foreach (AppUsage a in lastApps.Apps)
             {
                 byName[a.Name] = a;
+                if (!newSample) continue;
                 if (lastApps.NetworkAvailable && a.NetBps > 0) NetRank.Add(a.Name, a.NetBps, now);
                 if (a.MemBytes > 0) MemRank.Add(a.Name, a.MemBytes, now);
                 if (a.VramBytes > 0) VramRank.Add(a.Name, a.VramBytes, now);
@@ -572,7 +574,7 @@ namespace BarkBarkTracker
                 float most = 1;
                 foreach (AppUsage a in top) most = Math.Max(most, a.NetBps);
                 foreach (AppUsage a in top)
-                    netAppsCard.Meters.Add(new Meter(a.Name, a.NetBps / most, "↓ " + Fmt.Rate(a.DownBps) + "   ↑ " + Fmt.Rate(a.UpBps), Theme.Net));
+                    netAppsCard.Meters.Add(new Meter(a.Name + RuleMark(a.Name), a.NetBps / most, "↓ " + Fmt.Rate(a.DownBps) + "   ↑ " + Fmt.Rate(a.UpBps), Theme.Net) { Tag = a.Name });
                 netAppsCard.Empty = "No app used the network in the last 3 minutes.";
             }
             else netAppsCard.Empty = "Per-app network use " + (lastApps.NetworkError.Length > 0 ? lastApps.NetworkError : "is not available") + ".";
@@ -580,12 +582,12 @@ namespace BarkBarkTracker
             memAppsCard.Meters.Clear();
             double ram = last != null && last.RamTotalGb.HasValue ? last.RamTotalGb.Value * 1024.0 * 1024 * 1024 : 0;
             foreach (AppUsage a in Pick(MemRank.Top(TopApps, now), byName))
-                memAppsCard.Meters.Add(new Meter(Counted(a), ram > 0 ? (float)(a.MemBytes / ram) : (float?)null, Fmt.Bytes(a.MemBytes), Theme.Ram));
+                memAppsCard.Meters.Add(new Meter(Counted(a), ram > 0 ? (float)(a.MemBytes / ram) : (float?)null, Fmt.Bytes(a.MemBytes), Theme.Ram) { Tag = a.Name });
 
             vramAppsCard.Meters.Clear();
             double vram = last != null && last.Gpus.Count > 0 && last.Gpus[0].VramTotalMb.HasValue ? last.Gpus[0].VramTotalMb.Value * 1024.0 * 1024 : 0;
             foreach (AppUsage a in Pick(VramRank.Top(TopApps, now), byName))
-                vramAppsCard.Meters.Add(new Meter(Counted(a), vram > 0 ? (float)Math.Min(1, a.VramBytes / vram) : (float?)null, Fmt.Bytes(a.VramBytes), Theme.Gpu));
+                vramAppsCard.Meters.Add(new Meter(Counted(a), vram > 0 ? (float)Math.Min(1, a.VramBytes / vram) : (float?)null, Fmt.Bytes(a.VramBytes), Theme.Gpu) { Tag = a.Name });
             vramAppsCard.Empty = "No app used video memory in the last 3 minutes.";
             Dash.Relayout();
             Dash.Invalidate();
@@ -604,6 +606,14 @@ namespace BarkBarkTracker
         }
 
         static string Counted(AppUsage a) { return a.Name + (a.Count > 1 ? "  ×" + a.Count : ""); }
+
+        // On the network card: the app's own rule, so a click's result shows.
+        string RuleMark(string app)
+        {
+            AppRule r;
+            if (!Alerts.PerApp.TryGetValue(app, out r)) return "";
+            return r.Never ? "  · no alerts" : "  · alert " + r.Short();
+        }
 
         void SortApps(int column)
         {
@@ -693,11 +703,12 @@ namespace BarkBarkTracker
                 Alerts.Save();
                 AddLog("Settings", "Bandwidth alerts", AlertSummary());
             }
+            FillAppCards(false);
         }
 
         // Apps page, right-click an app: its own limit, never alert, or back to the rule for every app.
         readonly ContextMenuStrip appMenu = new ContextMenuStrip();
-        internal ToolStripMenuItem AppOwnItem, AppNeverItem, AppGeneralItem;
+        internal ToolStripMenuItem AppTitleItem, AppOwnItem, AppNeverItem, AppGeneralItem;
         string menuApp;
 
         void BuildAppMenu()
@@ -705,11 +716,20 @@ namespace BarkBarkTracker
             appMenu.Renderer = new ToolStripProfessionalRenderer(new DarkColors());
             appMenu.BackColor = Theme.Card;
             appMenu.Font = Theme.Ui(9.5f);
+            AppTitleItem = new ToolStripMenuItem("") { Enabled = false };
             AppOwnItem = new ToolStripMenuItem("Own alert limit...", null, delegate { EditAppAlert(menuApp); });
             AppNeverItem = new ToolStripMenuItem("Never alert for this app", null, delegate { SetAppRule(menuApp, new AppRule { Never = true }); });
             AppGeneralItem = new ToolStripMenuItem("Use the rule for every app", null, delegate { SetAppRule(menuApp, null); });
-            appMenu.Items.AddRange(new ToolStripItem[] { AppOwnItem, AppNeverItem, AppGeneralItem });
+            appMenu.Items.AddRange(new ToolStripItem[] { AppTitleItem, new ToolStripSeparator(), AppOwnItem, AppNeverItem, AppGeneralItem });
             foreach (ToolStripItem i in appMenu.Items) i.ForeColor = Theme.Text;
+            // the overview's top 3: click an app (either button) for the same menu
+            Dash.MouseUp += delegate(object o, MouseEventArgs e)
+            {
+                Meter m = Dash.MeterAt(e.Location);
+                if (m == null || m.Tag == null || (e.Button != MouseButtons.Left && e.Button != MouseButtons.Right)) return;
+                PrepareAppMenu(m.Tag);
+                appMenu.Show(Dash, e.Location);
+            };
             AppGrid.CellMouseDown += delegate(object o, DataGridViewCellMouseEventArgs e)
             {
                 if (e.Button != MouseButtons.Right || e.RowIndex < 0) return;
@@ -724,6 +744,7 @@ namespace BarkBarkTracker
         internal void PrepareAppMenu(string app)
         {
             menuApp = app;
+            AppTitleItem.Text = app + " · bandwidth alert";
             AppRule r;
             bool has = Alerts.PerApp.TryGetValue(app, out r);
             AppOwnItem.Checked = has && !r.Never;
@@ -742,6 +763,7 @@ namespace BarkBarkTracker
                 Alerts.Save();
                 AddLog("Settings", "Bandwidth alert for " + app, Alerts.PerApp[app].Describe());
             }
+            FillAppCards(false);
         }
 
         internal void SetAppRule(string app, AppRule rule)
