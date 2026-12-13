@@ -69,6 +69,7 @@ namespace BarkBarkTracker
         public bool Regular;           // gaps within ±25% of each other
         public double PeakBps, ActiveBps, BytesPerOp;
         public long Bytes;
+        public bool[] Active;          // which ticks were active (null when idle): to find the apps behind them
         public double WindowS;
 
         public const long DefaultFloor = 8 * 1024;   // 80 KB/s
@@ -86,6 +87,7 @@ namespace BarkBarkTracker
             bool[] on = new bool[bytes.Length];
             for (int i = 0; i < bytes.Length; i++) on[i] = bytes[i] >= thr;
             for (int i = 1; i < bytes.Length - 1; i++) if (!on[i] && on[i - 1] && on[i + 1]) on[i] = true;   // bridge one quiet tick
+            p.Active = on;
 
             List<int> runs = new List<int>(), gaps = new List<int>();
             List<long> runBytes = new List<long>();

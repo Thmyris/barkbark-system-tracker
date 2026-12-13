@@ -209,6 +209,63 @@ namespace BarkBarkTracker
         }
     }
 
+    // Each app's I/O and network, second by second, for the last 70 s: to tell which apps were busy
+    // while a disk or adapter was. Apps' I/O counters don't say which disk, so this goes by timing.
+    public sealed class AppTimeline
+    {
+        public const int IoRead = 0, IoWrite = 1, Down = 2, Up = 3;
+        readonly Dictionary<long, Dictionary<string, float[]>> seconds = new Dictionary<long, Dictionary<string, float[]>>();
+
+        static long Key(DateTime t) { return t.Ticks / TimeSpan.TicksPerSecond; }
+
+        // A snapshot's rates cover the second before its time.
+        public void Add(ProcessSnapshot s)
+        {
+            DateTime t = s.Time == default(DateTime) ? DateTime.Now : s.Time;
+            Dictionary<string, float[]> d = new Dictionary<string, float[]>(StringComparer.OrdinalIgnoreCase);
+            foreach (AppUsage a in s.Apps)
+                if (a.IoReadBps > 0 || a.IoWriteBps > 0 || a.DownBps > 0 || a.UpBps > 0)
+                    d[a.Name] = new[] { a.IoReadBps, a.IoWriteBps, a.DownBps, a.UpBps };
+            long k = Key(t.AddMilliseconds(-500));
+            seconds[k] = d;
+            List<long> old = new List<long>();
+            foreach (long s2 in seconds.Keys) if (s2 < k - 70) old.Add(s2);
+            foreach (long s2 in old) seconds.Remove(s2);
+        }
+
+        // The apps with the most of one figure in the seconds a stream was active, with their share.
+        // active: the stream's ticks, oldest first, the last one ending at end.
+        public List<KeyValuePair<string, double>> Who(bool[] active, DateTime end, int tickMs, int field, int n)
+        {
+            List<KeyValuePair<string, double>> top = new List<KeyValuePair<string, double>>();
+            if (active == null) return top;
+            HashSet<long> secs = new HashSet<long>();
+            for (int i = 0; i < active.Length; i++)
+                if (active[i]) secs.Add(Key(end.AddMilliseconds(-(active.Length - 1 - i) * (double)tickMs)));
+            Dictionary<string, double> sum = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            double total = 0;
+            foreach (long k in secs)
+            {
+                Dictionary<string, float[]> d;
+                if (!seconds.TryGetValue(k, out d)) continue;
+                foreach (KeyValuePair<string, float[]> kv in d)
+                {
+                    double v = kv.Value[field];
+                    if (v <= 0) continue;
+                    double was;
+                    sum.TryGetValue(kv.Key, out was);
+                    sum[kv.Key] = was + v;
+                    total += v;
+                }
+            }
+            if (total <= 0) return top;
+            foreach (KeyValuePair<string, double> kv in sum) top.Add(new KeyValuePair<string, double>(kv.Key, kv.Value / total));
+            top.Sort(delegate(KeyValuePair<string, double> a, KeyValuePair<string, double> b) { return b.Value.CompareTo(a.Value); });
+            if (top.Count > n) top.RemoveRange(n, top.Count - n);
+            return top;
+        }
+    }
+
     // Ranks apps by their last three minutes: every second's figure counts, the recent ones most
     // (weight e^(-age/60 s): now 1, a minute ago 0.37, three minutes ago 0.05). So an app that was busy
     // all along stays ahead of a short spike, and one that just went quiet slides down soon.
