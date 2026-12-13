@@ -1,4 +1,4 @@
-// Network and memory per app, once a second.
+// Network, memory, CPU and I/O per app, once a second.
 //
 // Memory: one NtQuerySystemInformation(SystemProcessInformation) call lists every process with its
 // private working set, the figure Task Manager shows as "Memory".
@@ -22,7 +22,10 @@ namespace BarkBarkTracker
         public long MemBytes;                 // private working set, all its processes
         public long VramBytes;                // video memory (dedicated), all graphics cards
         public long TotalDown, TotalUp;       // since the tracker started
+        public float CpuPct;                  // share of the whole CPU (all cores = 100), this second
+        public float IoReadBps, IoWriteBps;   // file and disk I/O, this second (cached reads too)
         public float NetBps { get { return DownBps + UpBps; } }
+        public float IoBps { get { return IoReadBps + IoWriteBps; } }
     }
 
     public sealed class ProcessSnapshot
@@ -44,6 +47,7 @@ namespace BarkBarkTracker
         NetTrace net;
         readonly Dictionary<string, long[]> totals = new Dictionary<string, long[]>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<int, string> lastNames = new Dictionary<int, string>();   // for processes that ended this second
+        Dictionary<int, long[]> lastCounters = new Dictionary<int, long[]>();         // pid: cpu time, I/O read, I/O write
 
         public ProcessMonitor()
         {
@@ -145,12 +149,24 @@ namespace BarkBarkTracker
             ProcessSnapshot s = new ProcessSnapshot { Time = DateTime.Now };
             Dictionary<string, AppUsage> byName = new Dictionary<string, AppUsage>(StringComparer.OrdinalIgnoreCase);
             Dictionary<int, string> names = new Dictionary<int, string>();
+            Dictionary<int, long[]> counters = new Dictionary<int, long[]>();
+            double cpuCapacity = secs * 1e7 * Environment.ProcessorCount;
             foreach (ProcInfo p in procs)
             {
                 names[p.Pid] = p.Name;
                 AppUsage a = Get(byName, p.Name);
                 a.Count++;
                 a.MemBytes += p.PrivateBytes;
+                // CPU and I/O: the change since the last second, for the same process
+                counters[p.Pid] = new[] { p.CpuTime, p.IoRead, p.IoWrite };
+                long[] was;
+                string wasName;
+                if (lastCounters.TryGetValue(p.Pid, out was) && lastNames.TryGetValue(p.Pid, out wasName) && wasName == p.Name)
+                {
+                    a.CpuPct += (float)(Math.Max(0, p.CpuTime - was[0]) / cpuCapacity * 100);
+                    a.IoReadBps += (float)(Math.Max(0, p.IoRead - was[1]) / secs);
+                    a.IoWriteBps += (float)(Math.Max(0, p.IoWrite - was[2]) / secs);
+                }
                 long v;
                 if (vramByPid != null && vramByPid.TryGetValue(p.Pid, out v)) a.VramBytes += v;
             }
@@ -173,6 +189,7 @@ namespace BarkBarkTracker
             }
             lastNames.Clear();
             foreach (KeyValuePair<int, string> kv in names) lastNames[kv.Key] = kv.Value;
+            lastCounters = counters;
             s.Apps.AddRange(byName.Values);
             return s;
         }
@@ -264,6 +281,8 @@ namespace BarkBarkTracker
         public int Pid;
         public string Name = "";
         public long PrivateBytes;
+        public long CpuTime;           // user + kernel, 100 ns units, since it started
+        public long IoRead, IoWrite;   // bytes, every read/write the process made (files, disks, devices)
     }
 
     public static class ProcessList
@@ -292,11 +311,13 @@ namespace BarkBarkTracker
                         IntPtr e = new IntPtr(p);
                         int next = Marshal.ReadInt32(e, 0x00);
                         long privateWs = Marshal.ReadInt64(e, 0x08);
+                        long cpu = Marshal.ReadInt64(e, 0x28) + Marshal.ReadInt64(e, 0x30);   // user + kernel time, 100 ns
+                        long ioRead = Marshal.ReadInt64(e, 0xE8), ioWrite = Marshal.ReadInt64(e, 0xF0);   // Read/WriteTransferCount
                         int nameLen = Marshal.ReadInt16(e, 0x38) & 0xFFFF;
                         IntPtr namePtr = Marshal.ReadIntPtr(e, 0x40);
                         int pid = (int)Marshal.ReadIntPtr(e, 0x50).ToInt64();
                         string name = nameLen > 0 && namePtr != IntPtr.Zero ? Marshal.PtrToStringUni(namePtr, nameLen / 2) : pid == 0 ? "System Idle Process" : "System";
-                        if (pid != 0) list.Add(new ProcInfo { Pid = pid, Name = name, PrivateBytes = privateWs });
+                        if (pid != 0) list.Add(new ProcInfo { Pid = pid, Name = name, PrivateBytes = privateWs, CpuTime = cpu, IoRead = ioRead, IoWrite = ioWrite });
                         if (next == 0) break;
                         p += next;
                     }
