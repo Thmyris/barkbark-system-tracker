@@ -83,6 +83,7 @@ static class TrackerTests
             Step("device events", TestDeviceEvents);
             Step("logitech", TestLogitech);
             Step("apps", TestApps);
+            Step("startup apps", TestStartupApps);
             Step("pages", TestPages);
             Step("small window", TestSmallWindow);
             Step("updates", TestUpdates);
@@ -306,7 +307,7 @@ static class TrackerTests
     static void TestPages()
     {
         Ui(delegate { form.Size = new Size(1180, 780); });
-        string[] names = { "overview", "sensors", "devices", "apps-real", "log" };
+        string[] names = { "overview", "sensors", "devices", "apps-real", "startup-real", "log" };
         for (int i = 0; i < names.Length; i++)
         {
             int page = i;
@@ -723,6 +724,113 @@ static class TrackerTests
         Check("alerts", "back to the rule for every app", Ui(delegate { return !form.Alerts.PerApp.ContainsKey("steam.exe"); }) &&
               Ui(delegate { return LogText(); }).Contains("Bandwidth alert for steam.exe"), "");
         Ui(delegate { form.Alerts.PerApp.Clear(); form.Alerts.Save(); });
+    }
+
+    // The Startup page on made-up Run keys and a folder under tests\out (never the real ones),
+    // then a read of the real list without changing it.
+    static void TestStartupApps()
+    {
+        // the program a command starts
+        string sys = Environment.SystemDirectory;
+        Check("startup apps", "the program in a command line", StartupApps.FileOf("\"C:\\Program Files\\X\\x.exe\" --tray") == "C:\\Program Files\\X\\x.exe" &&
+              StartupApps.FileOf(sys + "\\notepad.exe /a b") == sys + "\\notepad.exe" &&
+              StartupApps.FileOf("rundll32.exe shell32.dll,Foo").Equals(sys + "\\rundll32.exe", StringComparison.OrdinalIgnoreCase) &&
+              StartupApps.FileOf("%SystemRoot%\\System32\\notepad.exe") == Environment.ExpandEnvironmentVariables("%SystemRoot%\\System32\\notepad.exe"),
+              StartupApps.FileOf("rundll32.exe shell32.dll,Foo"));
+        Check("startup apps", "on/off marks read as Task Manager writes them", StartupApps.IsOn(null) && StartupApps.IsOn(new byte[] { 2, 0, 0, 0 }) &&
+              StartupApps.IsOn(new byte[] { 6, 0 }) && !StartupApps.IsOn(new byte[] { 3, 0, 0, 0, 1, 2 }) && !StartupApps.IsOn(new byte[] { 7 }), "");
+
+        // a real read of this computer's list, untouched
+        Stopwatch sw = Stopwatch.StartNew();
+        List<StartupEntry> real = StartupApps.Read();
+        long realMs = sw.ElapsedMilliseconds;
+        Check("startup apps", "this computer's list read within 300 ms", realMs < 300, realMs + " ms, " + real.Count + " entries: " +
+              string.Join(", ", real.ConvertAll(delegate(StartupEntry e) { return e.Name + (e.On ? "" : " (off)"); }).ToArray()));
+
+        const string testKey = @"Software\BarkBark System Tracker tests";
+        string folder = Path.Combine(outDir, "startup-folder");
+        Directory.CreateDirectory(folder);
+        string lnk = Path.Combine(folder, "Pad.lnk");
+        Type ws = Type.GetTypeFromProgID("WScript.Shell");
+        object shell = Activator.CreateInstance(ws);
+        object sc = ws.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { lnk });
+        sc.GetType().InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { sys + "\\notepad.exe" });
+        sc.GetType().InvokeMember("Arguments", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { "/tray" });
+        sc.GetType().InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, sc, null);
+        List<StartupSource> was = StartupApps.Sources;
+        Microsoft.Win32.RegistryKey root = Microsoft.Win32.Registry.CurrentUser;
+        try
+        {
+            using (Microsoft.Win32.RegistryKey run = root.CreateSubKey(testKey + @"\Run"))
+            {
+                run.SetValue("Notes", "\"" + sys + "\\notepad.exe\" /min");
+                run.SetValue("Gone", "\"C:\\Nowhere\\gone.exe\"");
+            }
+            using (Microsoft.Win32.RegistryKey ap = root.CreateSubKey(testKey + @"\Approved\Run"))
+                ap.SetValue("Gone", new byte[] { 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, Microsoft.Win32.RegistryValueKind.Binary);
+            StartupApps.Sources = new List<StartupSource>
+            {
+                new StartupSource { Where = "Registry, this user", Hive = Microsoft.Win32.RegistryHive.CurrentUser, RunKey = testKey + @"\Run",
+                                    ApprovedHive = Microsoft.Win32.RegistryHive.CurrentUser, ApprovedKey = testKey + @"\Approved\Run" },
+                new StartupSource { Where = "Startup folder, this user", Folder = folder,
+                                    ApprovedHive = Microsoft.Win32.RegistryHive.CurrentUser, ApprovedKey = testKey + @"\Approved\StartupFolder" },
+            };
+            Ui(delegate { form.Size = new Size(1180, 780); SelectTab(4); });
+            Thread.Sleep(200);
+            Ui(delegate { Picture("startup"); });
+            string rows = Ui(delegate
+            {
+                StringBuilder sb = new StringBuilder();
+                foreach (DataGridViewRow r in form.StartupGrid.Rows) sb.Append(r.Cells[0].Value).Append('/').Append(r.Cells[1].Value).Append('/').Append(r.Cells[2].Value).Append("; ");
+                return sb.ToString();
+            });
+            Check("startup apps", "the page lists Run entries and the Startup folder, with on/off and publisher",
+                  rows == "Gone/Off/File not found; Notes/On/Microsoft Corporation; Pad/On/Microsoft Corporation; ", rows);
+            StartupEntry pad = Ui(delegate { return form.StartupEntries.Find(delegate(StartupEntry e) { return e.Name == "Pad"; }); });
+            Check("startup apps", "a shortcut shows what it starts", pad != null && pad.Command.Equals(sys + "\\notepad.exe /tray", StringComparison.OrdinalIgnoreCase) && pad.ValueName == "Pad.lnk", pad != null ? pad.Command : "missing");
+
+            // off, then on again: only the approved mark changes, the entry stays
+            StartupEntry notes = Ui(delegate { return form.StartupEntries.Find(delegate(StartupEntry e) { return e.Name == "Notes"; }); });
+            Ui(delegate { form.PrepareStartupMenu(notes); });
+            Check("startup apps", "the menu offers Turn off for an app that is on", Ui(delegate { return form.StartupToggleItem.Text; }) == "Turn off", "");
+            Ui(delegate { form.StartupToggleItem.PerformClick(); });
+            byte[] mark;
+            using (Microsoft.Win32.RegistryKey ap = root.OpenSubKey(testKey + @"\Approved\Run")) mark = ap.GetValue("Notes") as byte[];
+            long when = mark != null && mark.Length == 12 ? BitConverter.ToInt64(mark, 4) : 0;
+            bool stays;
+            using (Microsoft.Win32.RegistryKey run = root.OpenSubKey(testKey + @"\Run")) stays = run.GetValue("Notes") != null;
+            Check("startup apps", "Turn off writes Task Manager's mark (03 and the time) and keeps the entry",
+                  mark != null && mark[0] == 3 && Math.Abs((DateTime.UtcNow - DateTime.FromFileTimeUtc(when)).TotalMinutes) < 2 && stays &&
+                  Ui(delegate { return LogText(); }).Contains("Startup|Notes"), mark == null ? "no mark" : BitConverter.ToString(mark));
+            string notesRow = Ui(delegate { foreach (DataGridViewRow r in form.StartupGrid.Rows) if ((string)r.Cells[0].Value == "Notes") return (string)r.Cells[1].Value; return ""; });
+            Check("startup apps", "the page shows it off", notesRow == "Off", notesRow);
+            notes = Ui(delegate { return form.StartupEntries.Find(delegate(StartupEntry e) { return e.Name == "Notes"; }); });
+            Ui(delegate { form.SetStartupOn(notes, true); });
+            using (Microsoft.Win32.RegistryKey ap = root.OpenSubKey(testKey + @"\Approved\Run")) mark = ap.GetValue("Notes") as byte[];
+            Check("startup apps", "Turn on writes 02", mark != null && mark[0] == 2 && BitConverter.ToInt64(mark, 4) == 0, BitConverter.ToString(mark));
+
+            // a shortcut in the folder, turned off by its file name
+            pad = Ui(delegate { return form.StartupEntries.Find(delegate(StartupEntry e) { return e.Name == "Pad"; }); });
+            Ui(delegate { form.SetStartupOn(pad, false); });
+            using (Microsoft.Win32.RegistryKey ap = root.OpenSubKey(testKey + @"\Approved\StartupFolder")) mark = ap == null ? null : ap.GetValue("Pad.lnk") as byte[];
+            Check("startup apps", "a Startup folder shortcut is turned off by its file name", mark != null && mark[0] == 3, "");
+
+            // Open file location, and a missing file can't be opened
+            string shown = null;
+            MainForm.ShowFile = delegate(string p) { shown = p; };
+            Ui(delegate { form.PrepareStartupMenu(notes); form.StartupFolderItem.PerformClick(); });
+            Check("startup apps", "Open file location shows the program's file", shown == sys + "\\notepad.exe", shown ?? "nothing");
+            StartupEntry gone = Ui(delegate { return form.StartupEntries.Find(delegate(StartupEntry e) { return e.Name == "Gone"; }); });
+            Ui(delegate { form.PrepareStartupMenu(gone); });
+            Check("startup apps", "a missing file: Turn on offered, Open file location greyed out",
+                  Ui(delegate { return form.StartupToggleItem.Text == "Turn on" && !form.StartupFolderItem.Enabled; }), "");
+        }
+        finally
+        {
+            StartupApps.Sources = was;
+            root.DeleteSubKeyTree(testKey, false);   // the test's own made-up keys
+            Ui(delegate { form.StartupEntries.Clear(); });
+        }
     }
 
     // Shows a dialog fully transparent (never in front, never focused), draws it, hides it.

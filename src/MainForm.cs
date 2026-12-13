@@ -1,4 +1,4 @@
-// The window: a header (uptime, admin state, Help), five pages (Overview, Sensors, Devices, Apps, Log).
+// The window: a header (uptime, admin state, Help), six pages (Overview, Sensors, Devices, Apps, Startup, Log).
 // Sensors arrive once a second from the Sensors thread; the device list is scanned every few
 // seconds and at once when Windows says a device came or went.
 using System;
@@ -40,7 +40,7 @@ namespace BarkBarkTracker
         readonly Panel overviewPage;
         internal Panel overviewPageForTests { get { return overviewPage; } }
         internal readonly Dashboard Dash;
-        internal readonly DataGridView SensorGrid, DeviceGrid, AppGrid, LogGrid;
+        internal readonly DataGridView SensorGrid, DeviceGrid, AppGrid, StartupGrid, LogGrid;
         readonly Control[] pages;
         readonly Timer deviceTimer = new Timer(), logiTimer = new Timer(), devChangeTimer = new Timer(), clockTimer = new Timer(), updateTimer = new Timer();
         readonly ContextMenuStrip helpMenu = new ContextMenuStrip(), optionsMenu = new ContextMenuStrip();
@@ -62,7 +62,7 @@ namespace BarkBarkTracker
 
             header = new Header(this) { Dock = DockStyle.Top, Height = Theme.Px(64) };
             tabs = new TabBar { Dock = DockStyle.Top, Height = Theme.Px(40) };
-            tabs.Items.AddRange(new[] { "Overview", "Sensors", "Devices", "Apps", "Log" });
+            tabs.Items.AddRange(new[] { "Overview", "Sensors", "Devices", "Apps", "Startup", "Log" });
 
             Dash = new Dashboard { Location = Point.Empty };
             overviewPage = new DoubleBufferedPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.Back };
@@ -78,7 +78,10 @@ namespace BarkBarkTracker
             foreach (DataGridViewColumn c in AppGrid.Columns) c.SortMode = DataGridViewColumnSortMode.Programmatic;   // the arrow; sorting is ours
             AppGrid.ColumnHeaderMouseClick += delegate(object o, DataGridViewCellMouseEventArgs e) { SortApps(e.ColumnIndex); };
 
-            pages = new Control[] { overviewPage, Wrap(SensorGrid), Wrap(DeviceGrid), Wrap(AppGrid), Wrap(LogGrid) };
+            StartupGrid = MakeGrid(new[] { "Name", "Status", "Publisher", "Command", "Where" }, new[] { 18, 8, 16, 40, 18 });
+            StartupGrid.ShowCellToolTips = true;
+
+            pages = new Control[] { overviewPage, Wrap(SensorGrid), Wrap(DeviceGrid), Wrap(AppGrid), Wrap(StartupGrid), Wrap(LogGrid) };
             foreach (Control p in pages) { p.Visible = false; Controls.Add(p); }
             Controls.Add(tabs);
             Controls.Add(header);
@@ -189,6 +192,7 @@ namespace BarkBarkTracker
             if (tabs.Selected == 0) FitDashboard();
             if (tabs.Selected == 1) FillSensors();
             if (tabs.Selected == 3) FillApps();
+            if (tabs.Selected == 4) FillStartup();
             DarkScrollBars(pages[tabs.Selected]);
         }
 
@@ -772,6 +776,76 @@ namespace BarkBarkTracker
             if (rule == null) Alerts.PerApp.Remove(app); else Alerts.PerApp[app] = rule;
             Alerts.Save();
             AddLog("Settings", "Bandwidth alert for " + app, rule == null ? "The rule for every app" : rule.Describe());
+            FillAppCards(false);
+        }
+
+        // ---- Startup page: what Windows starts at sign-in; right-click to turn one on or off ----
+
+        internal List<StartupEntry> StartupEntries = new List<StartupEntry>();
+        readonly ContextMenuStrip startupMenu = new ContextMenuStrip();
+        internal ToolStripMenuItem StartupToggleItem, StartupFolderItem;
+        StartupEntry menuEntry;
+        internal static Action<string> ShowFile = delegate(string path) { Process.Start("explorer.exe", "/select,\"" + path + "\""); };
+
+        void BuildStartupMenu()
+        {
+            startupMenu.Renderer = new ToolStripProfessionalRenderer(new DarkColors());
+            startupMenu.BackColor = Theme.Card;
+            startupMenu.Font = Theme.Ui(9.5f);
+            StartupToggleItem = new ToolStripMenuItem("Turn off", null, delegate { if (menuEntry != null) SetStartupOn(menuEntry, !menuEntry.On); });
+            StartupFolderItem = new ToolStripMenuItem("Open file location", null, delegate { if (menuEntry != null) ShowFile(menuEntry.File); });
+            startupMenu.Items.AddRange(new ToolStripItem[] { StartupToggleItem, StartupFolderItem });
+            foreach (ToolStripItem i in startupMenu.Items) i.ForeColor = Theme.Text;
+            StartupGrid.CellMouseDown += delegate(object o, DataGridViewCellMouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Right || e.RowIndex < 0) return;
+                StartupGrid.CurrentCell = StartupGrid.Rows[e.RowIndex].Cells[Math.Max(0, e.ColumnIndex)];
+                StartupEntry en = StartupGrid.Rows[e.RowIndex].Tag as StartupEntry;
+                if (en == null) return;
+                PrepareStartupMenu(en);
+                startupMenu.Show(StartupGrid, StartupGrid.PointToClient(Cursor.Position));
+            };
+        }
+
+        internal void PrepareStartupMenu(StartupEntry e)
+        {
+            menuEntry = e;
+            StartupToggleItem.Text = e.On ? "Turn off" : "Turn on";
+            StartupFolderItem.Enabled = !e.Missing && File.Exists(e.File);
+        }
+
+        internal void FillStartup()
+        {
+            StartupEntries = StartupApps.Read();
+            string selected = StartupGrid.CurrentRow != null && StartupGrid.CurrentRow.Tag is StartupEntry ? ((StartupEntry)StartupGrid.CurrentRow.Tag).Source.Where + "|" + ((StartupEntry)StartupGrid.CurrentRow.Tag).ValueName : null;
+            StartupGrid.Rows.Clear();
+            foreach (StartupEntry e in StartupEntries)
+            {
+                int i = StartupGrid.Rows.Add(e.Name, e.On ? "On" : "Off", e.Missing ? "File not found" : e.Publisher, e.Command, e.Source.Where);
+                DataGridViewRow row = StartupGrid.Rows[i];
+                row.Tag = e;
+                row.Cells[3].ToolTipText = e.Command;
+                Color fc = e.On ? Theme.Text : Theme.Dim;
+                row.DefaultCellStyle.ForeColor = row.DefaultCellStyle.SelectionForeColor = fc;
+                row.Cells[1].Style.ForeColor = row.Cells[1].Style.SelectionForeColor = e.On ? Theme.Good : Theme.Dim;
+                if (e.Missing) row.Cells[2].Style.ForeColor = row.Cells[2].Style.SelectionForeColor = Theme.Warn;
+                if (selected != null && selected == e.Source.Where + "|" + e.ValueName) row.Selected = true;
+            }
+        }
+
+        internal void SetStartupOn(StartupEntry e, bool on)
+        {
+            try { StartupApps.SetOn(e, on); }
+            catch (Exception ex)
+            {
+                Log.Write(ex);
+                Tell(ex is UnauthorizedAccessException || ex is System.Security.SecurityException
+                     ? "Turning " + e.Name + " " + (on ? "on" : "off") + " needs administrator rights."
+                     : "Could not turn " + e.Name + " " + (on ? "on" : "off") + ": " + ex.Message);
+                return;
+            }
+            AddLog("Startup", e.Name, on ? "Turned on" : "Turned off");
+            FillStartup();
         }
 
         string AlertSummary()
@@ -1069,6 +1143,7 @@ namespace BarkBarkTracker
             optionsMenu.Items.Add(alertsItem);
             Alerts.Load();
             BuildAppMenu();
+            BuildStartupMenu();
             BuildHelpMenu();
         }
 
