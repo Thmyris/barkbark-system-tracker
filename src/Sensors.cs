@@ -67,9 +67,35 @@ namespace BarkBarkTracker
         public float? CpuFan, CpuFanPercent, CpuPump;   // rpm, rpm; from the board's fan chip (needs admin)
         public string CpuFanName = "";
         public float? RamUsedGb, RamTotalGb;
+        public float[] CoreLoads = new float[0];          // per core or thread, as the CPU reports them
+        public PerfInfo Perf;                             // commit, cache, pools, counts (Windows)
         public float? NetDownBps, NetUpBps;
         public List<GpuFigures> Gpus = new List<GpuFigures>();
         public List<DiskFigures> Disks = new List<DiskFigures>();
+    }
+
+    // GetPerformanceInfo: the memory figures Task Manager's Memory page shows, and the counts.
+    public sealed class PerfInfo
+    {
+        public long CommitBytes, CommitLimitBytes, CommitPeakBytes, CacheBytes, PagedBytes, NonPagedBytes, PhysTotal, PhysAvail;
+        public int Handles, Processes, Threads;
+
+        [System.Runtime.InteropServices.DllImport("psapi.dll")] static extern bool GetPerformanceInfo(byte[] info, int size);
+
+        public static PerfInfo Read()
+        {
+            byte[] b = new byte[104];
+            BitConverter.GetBytes(104).CopyTo(b, 0);
+            if (!GetPerformanceInfo(b, b.Length)) return null;
+            long page = BitConverter.ToInt64(b, 80);
+            Func<int, long> pages = delegate(int off) { return BitConverter.ToInt64(b, off) * page; };
+            return new PerfInfo
+            {
+                CommitBytes = pages(8), CommitLimitBytes = pages(16), CommitPeakBytes = pages(24), PhysTotal = pages(32), PhysAvail = pages(40),
+                CacheBytes = pages(48), PagedBytes = pages(64), NonPagedBytes = pages(72),
+                Handles = BitConverter.ToInt32(b, 88), Processes = BitConverter.ToInt32(b, 92), Threads = BitConverter.ToInt32(b, 96)
+            };
+        }
     }
 
     public sealed class GpuFigures
@@ -146,6 +172,7 @@ namespace BarkBarkTracker
             Snapshot snap = new Snapshot { Time = DateTime.Now };
             foreach (IHardware h in c.Hardware) snap.Hardware.Add(Copy(h, true));
             Pick(snap);
+            try { snap.Perf = PerfInfo.Read(); } catch (Exception ex) { Log.Write(ex); }
             return snap;
         }
 
@@ -180,6 +207,10 @@ namespace BarkBarkTracker
                         if (snap.CpuName.Length > 0) break;   // first CPU only
                         snap.CpuName = h.Name;
                         snap.CpuLoad = h.Get("Load", "CPU Total");
+                        List<float> cores = new List<float>();
+                        foreach (SensorValue sv in h.Sensors)
+                            if (sv.Type == "Load" && sv.Value.HasValue && sv.Name.StartsWith("CPU Core #", StringComparison.OrdinalIgnoreCase)) cores.Add(sv.Value.Value);
+                        snap.CoreLoads = cores.ToArray();
                         snap.CpuTemp = Temp(h.Get("Temperature", "CPU Package", "Core (Tctl/Tdie)", "Core (Tctl)", "Core Max", "Core Average"));
                         if (!snap.CpuTemp.HasValue) snap.CpuTemp = Temp(h.MaxOf("Temperature", ""));
                         snap.CpuClock = h.Get("Clock", "Cores (Average)");

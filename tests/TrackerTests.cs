@@ -84,6 +84,7 @@ static class TrackerTests
             Step("logitech", TestLogitech);
             Step("apps", TestApps);
             Step("startup apps", TestStartupApps);
+            Step("activity", TestActivity);
             Step("pages", TestPages);
             Step("small window", TestSmallWindow);
             Step("updates", TestUpdates);
@@ -588,12 +589,12 @@ static class TrackerTests
               Ui(delegate { return LogText(); }).Contains("Bandwidth alert|steam.exe"), shown.Count + " shown");
         string firstRow = Ui(delegate { return form.AppGrid.Rows.Count > 0 ? form.AppGrid.Rows[0].Cells[0].Value as string : ""; });
         Check("apps", "Apps page: the busiest app first", firstRow == "steam.exe" && Ui(delegate { return form.AppGrid.Rows.Count; }) == 5, firstRow);
-        typeof(MainForm).GetMethod("SortApps", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(form, new object[] { 4 });
+        typeof(MainForm).GetMethod("SortApps", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(form, new object[] { 7 });
         firstRow = Ui(delegate { return form.AppGrid.Rows[0].Cells[0].Value as string; });
         Check("apps", "sorting by memory puts the largest first", firstRow == "chrome.exe", firstRow);
         string vramCell = Ui(delegate
         {
-            foreach (DataGridViewRow r in form.AppGrid.Rows) if ((string)r.Cells[0].Value == "dwm.exe") return r.Cells[5].Value as string;
+            foreach (DataGridViewRow r in form.AppGrid.Rows) if ((string)r.Cells[0].Value == "dwm.exe") return r.Cells[8].Value as string;
             return "";
         });
         Check("apps", "Apps page shows video memory", vramCell == "300 MB", vramCell);
@@ -724,6 +725,97 @@ static class TrackerTests
         Check("alerts", "back to the rule for every app", Ui(delegate { return !form.Alerts.PerApp.ContainsKey("steam.exe"); }) &&
               Ui(delegate { return LogText(); }).Contains("Bandwidth alert for steam.exe"), "");
         Ui(delegate { form.Alerts.PerApp.Clear(); form.Alerts.Save(); });
+    }
+
+    [DllImport("kernel32.dll")] static extern bool GetProcessIoCounters(IntPtr process, long[] counters);
+
+    static long[] Ticks_(params int[] onAt) { long[] a = new long[600]; foreach (int i in onAt) a[i] = 2L << 20; return a; }
+
+    // Disks and network ten times a second: the burst/batch analysis on made-up minutes, per-app
+    // CPU and I/O, the real sampler, and real bursts written to this disk.
+    static void TestActivity()
+    {
+        const double tick = 0.1;
+        long f = Pattern.DefaultFloor;
+        // short bursts: 0.2 s every 3 s
+        List<int> on = new List<int>();
+        for (int s = 0; s < 600; s += 30) { on.Add(s); on.Add(s + 1); }
+        Pattern bursts = Pattern.Of(Ticks_(on.ToArray()), null, tick, f);
+        Check("activity", "short bursts found, with count, length and a regular interval", bursts.Kind == "bursts" && bursts.Runs == 20 &&
+              Math.Abs(bursts.MedianRunS - 0.2) < 0.01 && bursts.Regular && Math.Abs(bursts.MedianGapS + bursts.MedianRunS - 3.0) < 0.01, bursts.Describe());
+        // big batches: 8 s on, 12 s off
+        on.Clear();
+        for (int s = 0; s < 600; s += 200) for (int k = 0; k < 80; k++) on.Add(s + k);
+        Pattern batches = Pattern.Of(Ticks_(on.ToArray()), null, tick, f);
+        Check("activity", "big batches found", batches.Kind == "batches" && batches.Runs == 3 && Math.Abs(batches.MedianRunS - 8) < 0.01 && batches.MedianRunBytes == 160L << 20, batches.Describe());
+        // steady: on all the time, with a dip every second that is bridged
+        on.Clear();
+        for (int i = 0; i < 600; i++) if (i % 10 != 5) on.Add(i);
+        Pattern steady = Pattern.Of(Ticks_(on.ToArray()), null, tick, f);
+        Check("activity", "a steady stream with single-tick dips stays one stream", steady.Kind == "steady" && steady.Runs == 1, steady.Describe());
+        Pattern idle = Pattern.Of(new long[600], null, tick, f);
+        long[] crumbs = new long[600];
+        for (int i = 0; i < 600; i += 10) crumbs[i] = 512;   // 5 KB/s of chatter
+        Check("activity", "nothing, or chatter under the floor, is idle", idle.Kind == "idle" && Pattern.Of(crumbs, null, tick, f).Kind == "idle", Pattern.Of(crumbs, null, tick, f).Describe());
+        long[] big = Ticks_(10, 11, 12), ops = new long[600];
+        ops[10] = ops[11] = ops[12] = 2;
+        Check("activity", "bytes per operation", Math.Abs(Pattern.Of(big, ops, tick, f).BytesPerOp - (1L << 20)) < 1, "");
+
+        // per-app CPU and I/O: the change between two readings
+        ProcessMonitor pm = new ProcessMonitor();
+        pm.Build(new List<ProcInfo> { new ProcInfo { Pid = 7, Name = "busy.exe", CpuTime = 0, IoRead = 0, IoWrite = 0 } }, new Dictionary<int, long[]>(), 1);
+        ProcessSnapshot two = pm.Build(new List<ProcInfo> { new ProcInfo { Pid = 7, Name = "busy.exe", CpuTime = 10000000L * Environment.ProcessorCount / 4, IoRead = 3L << 20, IoWrite = 1L << 20 } },
+                                       new Dictionary<int, long[]>(), 1);
+        AppUsage busy = UsageOf(two, "busy.exe");
+        Check("activity", "per-app CPU share and I/O rates", Math.Abs(busy.CpuPct - 25) < 0.01 && busy.IoReadBps == 3 << 20 && busy.IoWriteBps == 1 << 20,
+              busy.CpuPct + "% R " + busy.IoReadBps + " W " + busy.IoWriteBps);
+
+        // the process list's CPU time and I/O for this process match Windows' own figures
+        Process me = Process.GetCurrentProcess();
+        long[] io = new long[6];
+        GetProcessIoCounters(me.Handle, io);
+        ProcInfo mine = ProcessList.Read().Find(delegate(ProcInfo p) { return p.Pid == me.Id; });
+        me.Refresh();
+        double cpuDiff = mine == null ? 999 : Math.Abs(mine.CpuTime / 1e7 - me.TotalProcessorTime.TotalSeconds);
+        Check("activity", "CPU time and I/O read from the right place", mine != null && cpuDiff < 0.5 && mine.IoRead >= io[3] && mine.IoRead - io[3] < (64L << 20) && mine.IoWrite >= io[4],
+              mine == null ? "missing" : "cpu off by " + cpuDiff.ToString("0.000") + " s; read " + mine.IoRead + " vs " + io[3]);
+
+        // the real sampler
+        ActivitySnapshot a = null;
+        WaitFor(delegate { a = Ui(delegate { return form.LastActivity; }); return a != null; }, 3000);
+        Check("activity", "disks and adapters arrive every second", a != null && a.Disks.Count > 0 && a.Adapters.Count > 0, a == null ? "nothing" :
+              a.Disks.Count + " disks: " + string.Join("; ", a.Disks.ConvertAll(delegate(DiskActivity d) { return "#" + d.Number + " " + d.Letters + " " + d.Model + " " + d.Bus + (d.Ssd == true ? " SSD" : d.Ssd == false ? " HDD" : "") + " " + Fmt.Bytes(d.Size); }).ToArray()) +
+              " | adapters: " + string.Join("; ", a.Adapters.ConvertAll(delegate(NetActivity n) { return n.Name + (n.Virtual ? " (virtual)" : ""); }).ToArray()));
+        string sysLetter = Path.GetPathRoot(Environment.SystemDirectory).TrimEnd('\\');
+        Check("activity", "the Windows drive's disk is known, with its model", a != null && a.Disks.Exists(delegate(DiskActivity d) { return d.Letters.Contains(sysLetter) && d.Model.Length > 0; }), sysLetter);
+
+        // real bursts: 3 × 24 MB written straight to the disk (no cache), 2 s apart
+        string outLetter = Path.GetPathRoot(outDir).TrimEnd('\\');
+        string file = Path.Combine(outDir, "burst-test.bin");
+        byte[] block = new byte[24 << 20];
+        new Random(1).NextBytes(block);
+        for (int k = 0; k < 3; k++)
+        {
+            using (FileStream fs = new FileStream(file, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+                fs.Write(block, 0, block.Length);
+            Thread.Sleep(2000);   // the gap between bursts is what's measured
+        }
+        Thread.Sleep(1100);
+        DiskActivity mineDisk = null;
+        a = Ui(delegate { return form.LastActivity; });
+        if (a != null) mineDisk = a.Disks.Find(delegate(DiskActivity d) { return d.Letters.Contains(outLetter); });
+        Check("activity", "real writes show as bursts on the disk they went to", mineDisk != null && mineDisk.Write.Runs >= 3 && mineDisk.Write.Kind != "idle" && mineDisk.Write.Kind != "steady",
+              mineDisk == null ? "no disk for " + outLetter : mineDisk.Write.Describe() + " | read: " + mineDisk.Read.Describe());
+
+        // the overview: everything on one screen at a normal full-screen size
+        Ui(delegate { form.Size = new Size(1920, 1040); SelectTab(0); form.overviewPageForTests.AutoScrollPosition = Point.Empty; });
+        Thread.Sleep(1200);
+        Ui(delegate { Picture("overview-1920"); });
+        int dashH = Ui(delegate { return form.Dash.Height; }), pageH = Ui(delegate { return form.overviewPageForTests.ClientSize.Height; });
+        Check("activity", "the overview fits one 1920×1080 screen", dashH <= pageH, dashH + " px of " + pageH);
+        Ui(delegate { form.Size = new Size(1600, 900); });
+        Thread.Sleep(300);
+        Ui(delegate { Picture("overview-1600"); form.Size = new Size(1180, 780); });
     }
 
     // The Startup page on made-up Run keys and a folder under tests\out (never the real ones),

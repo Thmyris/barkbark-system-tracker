@@ -8,24 +8,29 @@ namespace BarkBarkTracker
 {
     public static class Theme
     {
-        public static readonly Color Back = Color.FromArgb(0x16, 0x17, 0x1B);
-        public static readonly Color Bar = Color.FromArgb(0x1D, 0x1F, 0x24);
-        public static readonly Color Card = Color.FromArgb(0x22, 0x24, 0x2A);
-        public static readonly Color CardHover = Color.FromArgb(0x29, 0x2B, 0x32);
-        public static readonly Color Line = Color.FromArgb(0x33, 0x36, 0x3E);
-        public static readonly Color Track = Color.FromArgb(0x30, 0x33, 0x3A);
-        public static readonly Color Text = Color.FromArgb(0xEC, 0xED, 0xF0);
-        public static readonly Color SubText = Color.FromArgb(0x9A, 0x9E, 0xA8);
-        public static readonly Color Dim = Color.FromArgb(0x6B, 0x70, 0x7A);
+        // Nearly monochrome: greys, one accent for data (reads, downloads, load) and a second, paler
+        // one for the other direction (writes, uploads). Yellow and red only for warnings.
+        public static readonly Color Back = Color.FromArgb(0x10, 0x11, 0x13);
+        public static readonly Color Bar = Color.FromArgb(0x17, 0x18, 0x1B);
+        public static readonly Color Card = Color.FromArgb(0x16, 0x17, 0x1A);
+        public static readonly Color CardHover = Color.FromArgb(0x22, 0x24, 0x28);
+        public static readonly Color Line = Color.FromArgb(0x2A, 0x2C, 0x31);
+        public static readonly Color Track = Color.FromArgb(0x26, 0x28, 0x2D);
+        public static readonly Color Text = Color.FromArgb(0xD8, 0xDA, 0xDE);
+        public static readonly Color SubText = Color.FromArgb(0x8C, 0x90, 0x98);
+        public static readonly Color Dim = Color.FromArgb(0x5E, 0x62, 0x6A);
 
-        public static readonly Color Cpu = Color.FromArgb(0x4F, 0x8E, 0xF7);
-        public static readonly Color Gpu = Color.FromArgb(0x22, 0xC5, 0x5E);
-        public static readonly Color Ram = Color.FromArgb(0xA7, 0x8B, 0xFA);
-        public static readonly Color Net = Color.FromArgb(0xF5, 0x9E, 0x0B);
-        public static readonly Color Disk = Color.FromArgb(0x14, 0xB8, 0xA6);
-        public static readonly Color Good = Color.FromArgb(0x4A, 0xDE, 0x80);
-        public static readonly Color Warn = Color.FromArgb(0xFB, 0xBF, 0x24);
-        public static readonly Color Bad = Color.FromArgb(0xF8, 0x71, 0x71);
+        public static readonly Color Accent = Color.FromArgb(0x7F, 0xB2, 0xD0);
+        public static readonly Color Accent2 = Color.FromArgb(0xA8, 0xAC, 0xB4);
+        public static readonly Color Cpu = Accent, Gpu = Accent, Ram = Accent, Net = Accent, Disk = Accent;
+        public static readonly Color Good = Color.FromArgb(0x8F, 0xC9, 0x9B);
+        public static readonly Color Warn = Color.FromArgb(0xE0, 0xB0, 0x40);
+        public static readonly Color Bad = Color.FromArgb(0xE5, 0x6B, 0x6B);
+
+        public static Font Mono(float points, FontStyle style = FontStyle.Regular)
+        {
+            return new Font("Consolas", points, style);
+        }
 
         // The window is DPI-aware (system DPI, from its manifest); sizes in code are at 96 DPI.
         public static float Scale = 1f;
@@ -92,7 +97,7 @@ namespace BarkBarkTracker
         public static string Bytes(long b)
         {
             if (b >= 1L << 30) return (b / (double)(1L << 30)).ToString("0.0", C) + " GB";
-            if (b >= 1L << 20) return (b / (double)(1L << 20)).ToString("0", C) + " MB";
+            if (b >= 1L << 20) return (b / (double)(1L << 20)).ToString(b < 10L << 20 ? "0.0" : "0", C) + " MB";
             if (b >= 1L << 10) return (b / 1024.0).ToString("0", C) + " KB";
             return b.ToString(C) + " B";
         }

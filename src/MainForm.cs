@@ -74,7 +74,8 @@ namespace BarkBarkTracker
             LogGrid = MakeGrid(new[] { "Time", "What", "Device", "Where" }, new[] { 14, 18, 36, 32 });
             DeviceGrid.CellPainting += PaintBatteryCell;
             DeviceGrid.ShowCellToolTips = true;
-            AppGrid = MakeGrid(new[] { "App", "Processes", "Download", "Upload", "Memory", "Video memory", "Received", "Sent" }, new[] { 26, 9, 11, 11, 11, 12, 10, 10 });
+            AppGrid = MakeGrid(new[] { "App", "Processes", "CPU", "Download", "Upload", "I/O read", "I/O write", "Memory", "Video memory", "Received", "Sent" },
+                               new[] { 22, 8, 7, 9, 9, 9, 9, 9, 10, 9, 9 });
             foreach (DataGridViewColumn c in AppGrid.Columns) c.SortMode = DataGridViewColumnSortMode.Programmatic;   // the arrow; sorting is ours
             AppGrid.ColumnHeaderMouseClick += delegate(object o, DataGridViewCellMouseEventArgs e) { SortApps(e.ColumnIndex); };
 
@@ -125,6 +126,7 @@ namespace BarkBarkTracker
             ScanLogitechAsync();
             LoadStartupState();
             StartProcessMonitor();
+            StartActivity();
             if (!TestMode)
             {
                 deviceTimer.Start();
@@ -154,6 +156,7 @@ namespace BarkBarkTracker
             updateTimer.Stop();
             if (sensors != null) sensors.Dispose();
             if (processMonitor != null) processMonitor.Dispose();   // stops the network session
+            if (activity != null) activity.Dispose();
             base.OnFormClosed(e);
         }
 
@@ -233,8 +236,9 @@ namespace BarkBarkTracker
                 AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill, ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing,
                 ColumnHeadersHeight = Theme.Px(32), StandardTab = true
             };
-            g.RowTemplate.Height = Theme.Px(28);
+            g.RowTemplate.Height = Theme.Px(22);
             g.DefaultCellStyle.BackColor = Theme.Card;
+            g.DefaultCellStyle.Font = Theme.Mono(9f);
             g.DefaultCellStyle.ForeColor = Theme.Text;
             g.DefaultCellStyle.SelectionBackColor = Theme.CardHover;
             g.DefaultCellStyle.SelectionForeColor = Theme.Text;
@@ -253,59 +257,83 @@ namespace BarkBarkTracker
         }
 
         // ---- overview ----
+        // Four columns, one per subject: system (CPU, memory), graphics (GPUs, peripherals),
+        // storage (disks), network. Each by-app card sits under what it breaks down.
 
+        const int GroupSystem = 0, GroupGraphics = 1, GroupStorage = 2, GroupNetwork = 3;
         Card cpuCard, ramCard, netCard, diskCard, batteryCard;
         readonly List<Card> gpuCards = new List<Card>();
+        static readonly Color T = Theme.Text, S = Theme.SubText, D = Theme.Dim;
 
         void BuildOverview()
         {
-            cpuCard = new Card { Key = "cpu", Title = "CPU", Accent = Theme.Cpu, Graph = cpuLoad, Big = "–", BigNote = "load" };
-            ramCard = new Card { Key = "ram", Title = "Memory", Accent = Theme.Ram, Graph = ramUsed, Big = "–", BigNote = "used" };
-            netCard = new Card { Key = "net", Title = "Network", Subtitle = "All adapters", Accent = Theme.Net, Graph = netDown, Graph2 = netUp, Graph2Color = Theme.Cpu, GraphScale = 0, Big = "–", BigNote = "down" };
-            diskCard = new Card { Key = "disk", Title = "Disks", Accent = Theme.Disk };
-            batteryCard = new Card { Key = "battery", Title = "Batteries", Subtitle = "Peripherals", Accent = Theme.Good, Empty = "Looking for devices..." };
-            netAppsCard = new Card { Key = "netapps", Title = "Network by app", Subtitle = "Top 3, last 3 min · click an app for alerts", Accent = Theme.Net, Empty = "Starting...", Under = netCard };
-            memAppsCard = new Card { Key = "memapps", Title = "Memory by app", Subtitle = "Top 3, last 3 minutes", Accent = Theme.Ram, Empty = "Starting...", Under = ramCard };
-            vramAppsCard = new Card { Key = "vramapps", Title = "Video memory by app", Subtitle = "Top 3, last 3 minutes", Accent = Theme.Gpu, Empty = "Starting..." };
+            cpuCard = new Card { Key = "cpu", Title = "CPU", Graph = cpuLoad, Big = "–", BigNote = "load", Group = GroupSystem };
+            cpuAppsCard = new Card { Key = "cpuapps", Title = "CPU by app", Subtitle = "top 3 · 3 min", Empty = "Starting...", Group = GroupSystem };
+            ramCard = new Card { Key = "ram", Title = "Memory", Graph = ramUsed, Big = "–", BigNote = "used", Group = GroupSystem };
+            memAppsCard = new Card { Key = "memapps", Title = "Memory by app", Subtitle = "top 3 · 3 min", Empty = "Starting...", Group = GroupSystem };
+            vramAppsCard = new Card { Key = "vramapps", Title = "Video memory by app", Subtitle = "top 3 · 3 min", Empty = "Starting...", Group = GroupGraphics };
+            batteryCard = new Card { Key = "battery", Title = "Peripherals", Subtitle = "battery", Empty = "Looking for devices...", Group = GroupGraphics };
+            diskCard = new Card { Key = "disk", Title = "Disks", Subtitle = "60 s at 100 ms", Empty = "Reading disks...", Big = "–", BigNote = "r+w", Group = GroupStorage };
+            ioAppsCard = new Card { Key = "ioapps", Title = "I/O by app", Subtitle = "top 3 · files, disks, cache", Empty = "Starting...", Group = GroupStorage };
+            netCard = new Card { Key = "net", Title = "Network", Subtitle = "real adapters", Graph = netDown, Graph2 = netUp, GraphScale = 0, Big = "–", BigNote = "↓", Empty = "Reading adapters...", Group = GroupNetwork };
+            netAppsCard = new Card { Key = "netapps", Title = "Network by app", Subtitle = "top 3 · click: alerts", Empty = "Starting...", Group = GroupNetwork };
             LayoutCards();
         }
 
         void LayoutCards()
         {
-            List<Card> list = new List<Card> { cpuCard };
-            list.AddRange(gpuCards);
-            vramAppsCard.Under = gpuCards.Count > 0 ? gpuCards[0] : null;   // the main graphics card
+            List<Card> list = new List<Card> { cpuCard, cpuAppsCard, ramCard, memAppsCard };
+            if (gpuCards.Count > 0) list.Add(gpuCards[0]);      // the main graphics card, then its by-app card
             list.Add(vramAppsCard);
-            list.Add(ramCard);
-            list.Add(memAppsCard);
+            for (int i = 1; i < gpuCards.Count; i++) list.Add(gpuCards[i]);
             list.Add(batteryCard);
+            list.Add(diskCard);
+            list.Add(ioAppsCard);
             list.Add(netCard);
             list.Add(netAppsCard);
-            if (diskCard.Meters.Count > 0 || diskCard.Facts.Count > 0) list.Add(diskCard);
             Dash.SetCards(list);
             FitDashboard();
         }
 
         internal Snapshot LastSnapshot { get { return last; } }
 
+        static string NeedsWhy(bool admin, bool pawnIo) { return !admin ? "needs admin" : !pawnIo ? "needs PawnIO" : "–"; }
+
         internal void OnSnapshot(Snapshot s)
         {
             last = s;
             if (processMonitor != null) processMonitor.StartVideoMemory();   // after the first reading: see there
             bool relayout = false;
+            PerfInfo pi = s.Perf;
 
             // CPU
             cpuLoad.Add(s.CpuLoad);
             cpuCard.Subtitle = s.CpuName;
-            cpuCard.Big = Fmt.Pct(s.CpuLoad);
+            cpuCard.Big = s.CpuLoad.HasValue ? s.CpuLoad.Value.ToString("0.0", CultureInfo.InvariantCulture) + "%" : "–";
             cpuCard.BigColor = Theme.LoadColor(s.CpuLoad, Theme.Text);
             cpuCard.Facts.Clear();
-            cpuCard.Facts.Add(new Fact("Temperature", s.CpuTemp.HasValue ? Fmt.Temp(s.CpuTemp) : (!admin ? "needs admin" : !pawnIo ? "needs PawnIO" : "–"), Theme.TempColor(s.CpuTemp)));
-            cpuCard.Facts.Add(new Fact("Clock", Fmt.Mhz(s.CpuClock), Theme.Text));
-            cpuCard.Facts.Add(new Fact("Power", Fmt.Watts(s.CpuPower), Theme.Text));
-            cpuCard.Facts.Add(new Fact("Fan", s.CpuFan.HasValue ? Fmt.Rpm(s.CpuFan) + (s.CpuFanPercent.HasValue ? " · " + Fmt.Pct(s.CpuFanPercent) : "")
-                                              : (!admin ? "needs admin" : !pawnIo ? "needs PawnIO" : "–"), Theme.Text));
-            if (s.CpuPump.HasValue) cpuCard.Facts.Add(new Fact("Pump", Fmt.Rpm(s.CpuPump), Theme.Text));
+            cpuCard.Facts.Add(new Fact("temp", s.CpuTemp.HasValue ? Fmt.Temp(s.CpuTemp) : NeedsWhy(admin, pawnIo), Theme.TempColor(s.CpuTemp)));
+            cpuCard.Facts.Add(new Fact("clock", Fmt.Mhz(s.CpuClock), T));
+            cpuCard.Facts.Add(new Fact("power", Fmt.Watts(s.CpuPower), T));
+            cpuCard.Facts.Add(new Fact("fan", s.CpuFan.HasValue ? Fmt.Rpm(s.CpuFan) + (s.CpuFanPercent.HasValue ? " " + Fmt.Pct(s.CpuFanPercent) : "") : NeedsWhy(admin, pawnIo), T));
+            if (s.CpuPump.HasValue) cpuCard.Facts.Add(new Fact("pump", Fmt.Rpm(s.CpuPump), T));
+            if (pi != null)
+            {
+                cpuCard.Facts.Add(new Fact("processes", pi.Processes.ToString(CultureInfo.InvariantCulture), T));
+                cpuCard.Facts.Add(new Fact("threads", pi.Threads.ToString(CultureInfo.InvariantCulture), T));
+                cpuCard.Facts.Add(new Fact("handles", pi.Handles.ToString("N0", CultureInfo.InvariantCulture), T));
+            }
+            cpuCard.Lines.Clear();
+            if (s.CoreLoads.Length > 0)
+            {
+                int busiest = 0;
+                float sum = 0;
+                for (int i = 0; i < s.CoreLoads.Length; i++) { sum += s.CoreLoads[i]; if (s.CoreLoads[i] > s.CoreLoads[busiest]) busiest = i; }
+                cpuCard.Lines.Add(Line.Text(new Span("per core ", S), new Span(s.CoreLoads.Length.ToString(), T), new Span(" · busiest ", S),
+                                            new Span("#" + (busiest + 1) + " " + s.CoreLoads[busiest].ToString("0") + "%", T, true),
+                                            new Span(" · idle <5%: ", S), new Span(Array.FindAll(s.CoreLoads, delegate(float v) { return v < 5; }).Length.ToString(), T)));
+                cpuCard.Lines.Add(Line.Of(s.CoreLoads));
+            }
 
             // GPUs: one card each
             if (gpuCards.Count != s.Gpus.Count) { gpuCards.Clear(); relayout = true; }
@@ -316,60 +344,164 @@ namespace BarkBarkTracker
                 {
                     History h;
                     if (!gpuLoad.TryGetValue(gf.Name, out h)) gpuLoad[gf.Name] = h = new History();
-                    gpuCards.Add(new Card { Key = "gpu" + i, Title = "GPU", Accent = Theme.Gpu, Graph = h, BigNote = "load" });
+                    gpuCards.Add(new Card { Key = "gpu" + i, Title = "GPU", Graph = h, BigNote = "load", Group = GroupGraphics });
                 }
                 Card c = gpuCards[i];
-                c.Title = s.Gpus.Count > 1 ? (gf.Discrete ? "GPU" : "Integrated GPU") : "GPU";
+                c.Title = s.Gpus.Count > 1 ? (gf.Discrete ? "GPU" : "iGPU") : "GPU";
                 c.Subtitle = gf.Name;
                 c.Graph.Add(gf.Load);
-                c.Big = Fmt.Pct(gf.Load);
+                c.Big = gf.Load.HasValue ? gf.Load.Value.ToString("0", CultureInfo.InvariantCulture) + "%" : "–";
                 c.BigColor = Theme.LoadColor(gf.Load, Theme.Text);
                 c.Facts.Clear();
-                c.Facts.Add(new Fact("Temperature", Fmt.Temp(gf.Temp), Theme.TempColor(gf.Temp)));
-                if (gf.HotSpot.HasValue) c.Facts.Add(new Fact("Hot spot", Fmt.Temp(gf.HotSpot), Theme.TempColor(gf.HotSpot - 10)));
-                if (gf.MemTemp.HasValue) c.Facts.Add(new Fact("Memory temp", Fmt.Temp(gf.MemTemp), Theme.TempColor(gf.MemTemp - 10)));
-                c.Facts.Add(new Fact("Clock", Fmt.Mhz(gf.Clock), Theme.Text));
-                c.Facts.Add(new Fact("Power", Fmt.Watts(gf.Power), Theme.Text));
-                if (gf.Fan.HasValue) c.Facts.Add(new Fact("Fan", Fmt.Rpm(gf.Fan) + (gf.FanPercent.HasValue ? " · " + Fmt.Pct(gf.FanPercent) : ""), Theme.Text));
+                c.Facts.Add(new Fact("temp", Fmt.Temp(gf.Temp), Theme.TempColor(gf.Temp)));
+                if (gf.HotSpot.HasValue) c.Facts.Add(new Fact("hot spot", Fmt.Temp(gf.HotSpot), Theme.TempColor(gf.HotSpot - 10)));
+                if (gf.MemTemp.HasValue) c.Facts.Add(new Fact("mem temp", Fmt.Temp(gf.MemTemp), Theme.TempColor(gf.MemTemp - 10)));
+                c.Facts.Add(new Fact("clock", Fmt.Mhz(gf.Clock), T));
+                c.Facts.Add(new Fact("power", Fmt.Watts(gf.Power), T));
+                if (gf.Fan.HasValue) c.Facts.Add(new Fact("fan", Fmt.Rpm(gf.Fan) + (gf.FanPercent.HasValue ? " " + Fmt.Pct(gf.FanPercent) : ""), T));
                 c.Meters.Clear();
                 if (gf.VramUsedMb.HasValue && gf.VramTotalMb.HasValue && gf.VramTotalMb.Value > 0)
-                    c.Meters.Add(new Meter("Video memory", gf.VramUsedMb.Value / gf.VramTotalMb.Value,
-                                           Fmt.Mb(gf.VramUsedMb) + " / " + Fmt.Mb(gf.VramTotalMb), Theme.Gpu));
+                    c.Meters.Add(new Meter("video memory", gf.VramUsedMb.Value / gf.VramTotalMb.Value,
+                                           Fmt.Mb(gf.VramUsedMb) + " / " + Fmt.Mb(gf.VramTotalMb) + "  " + (gf.VramUsedMb.Value / gf.VramTotalMb.Value * 100).ToString("0") + "%", Theme.Accent));
             }
 
             // Memory
             float? ramPct = s.RamUsedGb.HasValue && s.RamTotalGb.HasValue && s.RamTotalGb.Value > 0 ? s.RamUsedGb / s.RamTotalGb * 100 : null;
             ramUsed.Add(ramPct);
-            ramCard.Big = Fmt.Pct(ramPct);
+            ramCard.Big = ramPct.HasValue ? ramPct.Value.ToString("0.0", CultureInfo.InvariantCulture) + "%" : "–";
             ramCard.BigColor = Theme.LoadColor(ramPct, Theme.Text);
-            ramCard.Subtitle = s.RamTotalGb.HasValue ? Math.Round(s.RamTotalGb.Value) + " GB installed" : "";
+            ramCard.Subtitle = s.RamTotalGb.HasValue ? s.RamTotalGb.Value.ToString("0.0", CultureInfo.InvariantCulture) + " GB usable" : "";
             ramCard.Facts.Clear();
-            ramCard.Facts.Add(new Fact("In use", Fmt.Gb(s.RamUsedGb), Theme.Text));
-            ramCard.Facts.Add(new Fact("Free", Fmt.Gb(s.RamTotalGb - s.RamUsedGb), Theme.Text));
-
-            // Network
-            netDown.Add(s.NetDownBps);
-            netUp.Add(s.NetUpBps);
-            netCard.Big = Fmt.Rate(s.NetDownBps);
-            netCard.Facts.Clear();
-            netCard.Facts.Add(new Fact("Download", Fmt.Rate(s.NetDownBps), Theme.Net));
-            netCard.Facts.Add(new Fact("Upload", Fmt.Rate(s.NetUpBps), Theme.Cpu));
-
-            // Disks
-            int before = diskCard.Meters.Count;
-            diskCard.Meters.Clear();
-            diskCard.Subtitle = s.Disks.Count > 0 ? "" : "";
-            foreach (DiskFigures d in s.Disks)
+            ramCard.Facts.Add(new Fact("in use", Fmt.Gb(s.RamUsedGb), T));
+            ramCard.Facts.Add(new Fact("available", Fmt.Gb(s.RamTotalGb - s.RamUsedGb), T));
+            if (pi != null)
             {
-                string text = (d.Temp.HasValue ? Fmt.Temp(d.Temp) : "") + (d.UsedPercent.HasValue ? (d.Temp.HasValue ? " · " : "") + Fmt.Pct(d.UsedPercent) + " full" : "");
-                diskCard.Meters.Add(new Meter(d.Name, d.UsedPercent.HasValue ? d.UsedPercent / 100f : null, text.Length > 0 ? text : "–",
-                                              d.Temp.HasValue && d.Temp.Value >= 60 ? Theme.Warn : Theme.Disk));
+                ramCard.Facts.Add(new Fact("cached", Fmt.Bytes(pi.CacheBytes), T));
+                ramCard.Facts.Add(new Fact("commit", (pi.CommitBytes / (double)(1L << 30)).ToString("0.0", CultureInfo.InvariantCulture) + "/" + Fmt.Bytes(pi.CommitLimitBytes), pi.CommitBytes > pi.CommitLimitBytes * 0.9 ? Theme.Warn : T));
+                ramCard.Facts.Add(new Fact("paged pool", Fmt.Bytes(pi.PagedBytes), T));
+                ramCard.Facts.Add(new Fact("non-paged", Fmt.Bytes(pi.NonPagedBytes), T));
             }
-            if ((before == 0) != (diskCard.Meters.Count == 0)) relayout = true;
 
+            if (lastActivity != null) FillDisks(lastActivity);   // temperatures come from here
             if (relayout) LayoutCards(); else { Dash.Relayout(); Dash.Invalidate(); }
             header.ReadMs = sensors != null ? sensors.LastUpdateMs : 0;
             if (tabs.Selected == 1) FillSensors();
+        }
+
+        // ---- disks and network, from the 10-per-second sampler ----
+
+        ActivityMonitor activity;
+        ActivitySnapshot lastActivity;
+        internal ActivitySnapshot LastActivity { get { return lastActivity; } }
+
+        void StartActivity()
+        {
+            activity = new ActivityMonitor();
+            activity.Updated += delegate(ActivitySnapshot a) { Post(delegate { OnActivity(a); }); };
+            activity.Start();
+        }
+
+        internal void OnActivity(ActivitySnapshot a)
+        {
+            lastActivity = a;
+            FillDisks(a);
+            FillNetwork(a);
+            Dash.Relayout();
+            Dash.Invalidate();
+        }
+
+        static string Pad(string s, int n) { return s.Length >= n ? s : s.PadLeft(n); }
+        static string Rate(double bps) { return Fmt.Rate((float)bps); }
+        static string Size_(double b) { return b <= 0 ? "–" : Fmt.Bytes((long)b); }
+
+        // "R  12.4 MB/s  310 io/s  40 KB/io  0.21 ms"
+        static Line IoLine(string dir, double bps, double ops, double perOp, double ms, string unit)
+        {
+            bool idle = bps <= 0 && ops <= 0;
+            return Line.Text(new Span(dir + " ", S), new Span(Pad(Rate(bps), 9), idle ? D : T, !idle),
+                             new Span(Pad(ops.ToString("0", CultureInfo.InvariantCulture), 5) + " " + unit + "/s", idle ? D : T),
+                             new Span(Pad(Size_(perOp), 7) + "/" + unit, idle ? D : T),
+                             new Span(ms >= 0 ? Pad(ms.ToString(ms < 10 ? "0.00" : "0.0", CultureInfo.InvariantCulture), 6) + "ms" : "", idle ? D : T));
+        }
+
+        static Line PatternLine(string dir, Pattern p)
+        {
+            Color c = p.Kind == "idle" ? D : p.Kind == "bursts" || p.Kind == "batches" ? Theme.Accent : T;
+            return Line.Text(new Span(dir + " ", S), new Span(p.Describe(), c));
+        }
+
+        void FillDisks(ActivitySnapshot a)
+        {
+            diskCard.Lines.Clear();
+            double total = 0;
+            foreach (DiskActivity d in a.Disks)
+            {
+                total += d.ReadBps + d.WriteBps;
+                string kind = d.Bus + (d.Ssd.HasValue ? (d.Ssd.Value ? " SSD" : " HDD") : "") + (d.Size > 0 ? " " + Fmt.Bytes(d.Size) : "");
+                float? temp = DiskTemp(d.Model);
+                List<Span> head = new List<Span> { new Span("#" + d.Number + " " + (d.Letters.Length > 0 ? d.Letters : "-") + " ", d.IdleMinute ? S : T, true),
+                                                   new Span(d.Model + "  ", d.IdleMinute ? S : T), new Span(kind, D) };
+                if (temp.HasValue) head.Add(new Span("  " + Fmt.Temp(temp), Theme.TempColor(temp)));
+                if (d.IdleMinute) { head.Add(new Span("  idle", D)); diskCard.Lines.Add(Line.Text(head.ToArray())); continue; }
+                diskCard.Lines.Add(Line.Text(head.ToArray()));
+                diskCard.Lines.Add(IoLine(" R", d.ReadBps, d.ReadIops, d.ReadBytesPerOp, d.ReadIops > 0 ? d.ReadMs : -1, "io"));
+                diskCard.Lines.Add(IoLine(" W", d.WriteBps, d.WriteIops, d.WriteBytesPerOp, d.WriteIops > 0 ? d.WriteMs : -1, "io"));
+                List<Span> busy = new List<Span> { new Span("   busy ", S), new Span(Pad(d.ActivePct.ToString("0", CultureInfo.InvariantCulture), 3) + "%", d.ActivePct >= 90 ? Theme.Warn : T, true),
+                                                   new Span("  queue ", S), new Span(d.Queue.ToString(), d.Queue >= 4 ? Theme.Warn : T) };
+                foreach (VolumeInfo v in d.Volumes)
+                    if (v.Total > 0) busy.Add(new Span("  " + v.Letter + " " + Fmt.Bytes(v.Free) + " free", v.Free < v.Total / 20 ? Theme.Warn : S));
+                diskCard.Lines.Add(Line.Text(busy.ToArray()));
+                diskCard.Lines.Add(PatternLine(" R", d.Read));
+                diskCard.Lines.Add(PatternLine(" W", d.Write));
+                diskCard.Lines.Add(Line.Strip(d.ReadTicks, d.WriteTicks));
+            }
+            diskCard.Big = a.Disks.Count > 0 ? Rate(total) : "–";
+            diskCard.Empty = "No disk answered.";
+        }
+
+        // LibreHardwareMonitor's disk temperature (admin), matched by model name.
+        float? DiskTemp(string model)
+        {
+            if (last == null) return null;
+            foreach (DiskFigures f in last.Disks)
+                if (f.Temp.HasValue && (f.Name.IndexOf(model, StringComparison.OrdinalIgnoreCase) >= 0 || model.IndexOf(f.Name, StringComparison.OrdinalIgnoreCase) >= 0))
+                    return f.Temp;
+            return null;
+        }
+
+        void FillNetwork(ActivitySnapshot a)
+        {
+            netDown.Add((float)a.DownBps);
+            netUp.Add((float)a.UpBps);
+            netCard.Big = Rate(a.DownBps);
+            netCard.BigNote = "↓  " + Rate(a.UpBps) + " ↑";
+            netCard.Facts.Clear();
+            netCard.Lines.Clear();
+            long peakD = 0, peakU = 0;
+            foreach (long v in a.DownTicks) peakD = Math.Max(peakD, v);
+            foreach (long v in a.UpTicks) peakU = Math.Max(peakU, v);
+            netCard.Facts.Add(new Fact("peak ↓ 60 s", Rate(peakD * 10.0), T));
+            netCard.Facts.Add(new Fact("peak ↑ 60 s", Rate(peakU * 10.0), T));
+            foreach (NetActivity n in a.Adapters)
+            {
+                bool quiet = n.IdleMinute;
+                string speed = n.Speed >= 1000000000 ? (n.Speed / 1e9).ToString("0.#", CultureInfo.InvariantCulture) + " Gb/s" : n.Speed > 0 ? (n.Speed / 1e6).ToString("0", CultureInfo.InvariantCulture) + " Mb/s" : "";
+                List<Span> head = new List<Span> { new Span(n.Name + " ", quiet ? S : T, true), new Span(n.Type + (n.Virtual ? " (virtual, not in total)" : "") + "  " + speed + "  " + n.Address, D) };
+                if (quiet)
+                {
+                    if (n.Virtual) continue;   // a quiet VPN or VM adapter: nothing to show
+                    head.Add(new Span("  idle", D));
+                    netCard.Lines.Add(Line.Text(head.ToArray()));
+                    continue;
+                }
+                netCard.Lines.Add(Line.Text(head.ToArray()));
+                netCard.Lines.Add(IoLine(" ↓", n.DownBps, n.DownPps, n.DownPps > 0 ? n.DownBps / n.DownPps : 0, -1, "pk"));
+                netCard.Lines.Add(IoLine(" ↑", n.UpBps, n.UpPps, n.UpPps > 0 ? n.UpBps / n.UpPps : 0, -1, "pk"));
+                netCard.Lines.Add(Line.Text(new Span("   since up ", S), new Span("↓ " + Fmt.Bytes(n.TotalDown) + "  ↑ " + Fmt.Bytes(n.TotalUp), T)));
+                netCard.Lines.Add(PatternLine(" ↓", n.Down));
+                netCard.Lines.Add(PatternLine(" ↑", n.Up));
+                netCard.Lines.Add(Line.Strip(n.DownTicks, n.UpTicks));
+            }
         }
 
         // ---- sensors page ----
@@ -526,7 +658,7 @@ namespace BarkBarkTracker
         ProcessSnapshot lastApps;
         int appSort = -1;            // column; -1: by network, then memory
         bool appSortAsc;
-        Card netAppsCard, memAppsCard, vramAppsCard;
+        Card netAppsCard, memAppsCard, vramAppsCard, cpuAppsCard, ioAppsCard;
 
         internal ProcessSnapshot LastApps { get { return lastApps; } }
 
@@ -552,7 +684,7 @@ namespace BarkBarkTracker
 
         // The cards show the top 3 by the last three minutes (recent seconds weigh most), with
         // each app's figure right now.
-        internal readonly RecentRank NetRank = new RecentRank(), MemRank = new RecentRank(), VramRank = new RecentRank();
+        internal readonly RecentRank NetRank = new RecentRank(), MemRank = new RecentRank(), VramRank = new RecentRank(), CpuRank = new RecentRank(), IoRank = new RecentRank();
         const int TopApps = 3;
 
         // newSample: a new reading to rank; false only redraws (an app's rule changed)
@@ -568,8 +700,10 @@ namespace BarkBarkTracker
                 if (lastApps.NetworkAvailable && a.NetBps > 0) NetRank.Add(a.Name, a.NetBps, now);
                 if (a.MemBytes > 0) MemRank.Add(a.Name, a.MemBytes, now);
                 if (a.VramBytes > 0) VramRank.Add(a.Name, a.VramBytes, now);
+                if (a.CpuPct > 0) CpuRank.Add(a.Name, a.CpuPct, now);
+                if (a.IoBps > 0) IoRank.Add(a.Name, a.IoBps, now);
             }
-            NetRank.Prune(now); MemRank.Prune(now); VramRank.Prune(now);
+            NetRank.Prune(now); MemRank.Prune(now); VramRank.Prune(now); CpuRank.Prune(now); IoRank.Prune(now);
 
             netAppsCard.Meters.Clear();
             if (lastApps.NetworkAvailable)
@@ -593,6 +727,19 @@ namespace BarkBarkTracker
             foreach (AppUsage a in Pick(VramRank.Top(TopApps, now), byName))
                 vramAppsCard.Meters.Add(new Meter(Counted(a), vram > 0 ? (float)Math.Min(1, a.VramBytes / vram) : (float?)null, Fmt.Bytes(a.VramBytes), Theme.Gpu) { Tag = a.Name });
             vramAppsCard.Empty = "No app used video memory in the last 3 minutes.";
+
+            cpuAppsCard.Meters.Clear();
+            foreach (AppUsage a in Pick(CpuRank.Top(TopApps, now), byName))
+                cpuAppsCard.Meters.Add(new Meter(Counted(a), a.CpuPct / 100f, a.CpuPct.ToString("0.0", CultureInfo.InvariantCulture) + "%", Theme.Accent) { Tag = a.Name });
+            cpuAppsCard.Empty = "No app used the CPU in the last 3 minutes.";
+
+            ioAppsCard.Meters.Clear();
+            List<AppUsage> io = Pick(IoRank.Top(TopApps, now), byName);
+            float ioMost = 1;
+            foreach (AppUsage a in io) ioMost = Math.Max(ioMost, a.IoBps);
+            foreach (AppUsage a in io)
+                ioAppsCard.Meters.Add(new Meter(Counted(a), a.IoBps / ioMost, "R " + Fmt.Rate(a.IoReadBps) + "  W " + Fmt.Rate(a.IoWriteBps), Theme.Accent) { Tag = a.Name });
+            ioAppsCard.Empty = "No app read or wrote in the last 3 minutes.";
             Dash.Relayout();
             Dash.Invalidate();
         }
@@ -639,12 +786,15 @@ namespace BarkBarkTracker
                 {
                     case 0: r = string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase); break;
                     case 1: r = a.Count.CompareTo(b.Count); break;
-                    case 2: r = a.DownBps.CompareTo(b.DownBps); break;
-                    case 3: r = a.UpBps.CompareTo(b.UpBps); break;
-                    case 4: r = a.MemBytes.CompareTo(b.MemBytes); break;
-                    case 5: r = a.VramBytes.CompareTo(b.VramBytes); break;
-                    case 6: r = a.TotalDown.CompareTo(b.TotalDown); break;
-                    case 7: r = a.TotalUp.CompareTo(b.TotalUp); break;
+                    case 2: r = a.CpuPct.CompareTo(b.CpuPct); break;
+                    case 3: r = a.DownBps.CompareTo(b.DownBps); break;
+                    case 4: r = a.UpBps.CompareTo(b.UpBps); break;
+                    case 5: r = a.IoReadBps.CompareTo(b.IoReadBps); break;
+                    case 6: r = a.IoWriteBps.CompareTo(b.IoWriteBps); break;
+                    case 7: r = a.MemBytes.CompareTo(b.MemBytes); break;
+                    case 8: r = a.VramBytes.CompareTo(b.VramBytes); break;
+                    case 9: r = a.TotalDown.CompareTo(b.TotalDown); break;
+                    case 10: r = a.TotalUp.CompareTo(b.TotalUp); break;
                     default:
                         r = a.NetBps.CompareTo(b.NetBps);
                         if (r == 0) r = a.MemBytes.CompareTo(b.MemBytes);
@@ -665,7 +815,8 @@ namespace BarkBarkTracker
                 AppUsage a = apps[i];
                 object[] cells =
                 {
-                    a.Name, a.Count, net ? Fmt.Rate(a.DownBps) : "–", net ? Fmt.Rate(a.UpBps) : "–", Fmt.Bytes(a.MemBytes),
+                    a.Name, a.Count, a.CpuPct.ToString("0.0", CultureInfo.InvariantCulture) + " %", net ? Fmt.Rate(a.DownBps) : "–", net ? Fmt.Rate(a.UpBps) : "–",
+                    Fmt.Rate(a.IoReadBps), Fmt.Rate(a.IoWriteBps), Fmt.Bytes(a.MemBytes),
                     a.VramBytes > 0 ? Fmt.Bytes(a.VramBytes) : "–", net ? Fmt.Bytes(a.TotalDown) : "–", net ? Fmt.Bytes(a.TotalUp) : "–"
                 };
                 if (i >= AppGrid.Rows.Count) AppGrid.Rows.Add(cells);

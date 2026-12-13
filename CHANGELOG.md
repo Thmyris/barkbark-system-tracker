@@ -8,6 +8,12 @@ app's update box shows as "What's new").
 
 - **Set an app's bandwidth alert from the Overview:** click an app in any "by app" card. The network card shows each app's own limit next to its name.
 - **Startup page:** lists the programs Windows starts when you sign in (Run keys and Startup folders), with publisher and on/off. Right-click one to turn it off or on (the same switch as Task Manager's Startup tab) or open its file location.
+- **New overview look:** dense and nearly monochrome, in a monospace font, with one column each for system, graphics, storage and network, so everything fits on one screen.
+- **Disk tracking:** each disk with its model, type and drive letters, read/write speed, operations per second, size per operation, response time, busy % and queue, plus a 60-second activity strip.
+- **Burst or batch:** for each disk and network adapter, whether the last minute was idle, short bursts, big batches or a steady stream, with how many, how long, how big and how often.
+- **Network per adapter:** speed, packets and packet size, totals and activity for each adapter. VPN and VM adapters are left out of the total so traffic isn't counted twice.
+- **CPU and I/O per app:** new "CPU by app" and "I/O by app" cards, and CPU, I/O read and I/O write columns on the Apps page.
+- **More CPU and memory detail:** load per core, process, thread and handle counts, committed memory, cache and kernel pools.
 
 ## v0.21 (2026-12-12)
 
