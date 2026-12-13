@@ -2,14 +2,36 @@
 # (no SDK). LibreHardwareMonitorLib and the packages it needs come from nuget.org into lib\
 # (tools\fetch_libs.py, run once) and are copied next to the exe.
 # -Tests also builds the test programs (tests\), which run without asking for admin rights.
-param([switch]$Tests)
+# -Debug builds the debug copy instead: debug\BBSystemTrackerDebug.exe, with its own data folder and
+# the commit and build time in its title. tools\git-hooks\post-commit runs it after every commit;
+# a running debug copy restarts into the new build once this finishes.
+param([switch]$Tests, [switch]$Debug)
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $bin = Join-Path $root 'bin'
 $lib = Join-Path $root 'lib'
+$exeName = 'BBSystemTracker'
+$extra = @()
+if ($Debug) {
+    $bin = Join-Path $root 'debug'
+    $exeName = 'BBSystemTrackerDebug'
+    $Tests = $false
+    # One build at a time; the running debug copy waits while this lock is held.
+    $buildLock = New-Object System.Threading.Mutex($false, 'BBSystemTrackerDebugBuild')
+    try { [void]$buildLock.WaitOne() } catch [System.Threading.AbandonedMutexException] { }
+}
 New-Item -ItemType Directory -Force $bin | Out-Null
+if ($Debug) {
+    $commit = (& git -C $root rev-parse --short HEAD 2>$null)
+    if (-not $commit) { $commit = 'no commit' }
+    if (& git -C $root status --porcelain 2>$null) { $commit += '+changes' }
+    $built = Get-Date -Format 'd MMM HH:mm'
+    $info = Join-Path $bin 'DebugInfo.cs'
+    Set-Content -Encoding UTF8 $info ("namespace BarkBarkTracker {{ static class DebugInfo {{ public const string Commit = ""{0}""; public const string Built = ""{1}""; }} }}" -f $commit, $built)
+    $extra = @('/define:DEBUGBUILD', $info)
+}
 
 if (-not (Test-Path (Join-Path $lib 'LibreHardwareMonitorLib.dll'))) {
     & python (Join-Path $root 'tools\fetch_libs.py')
@@ -32,16 +54,21 @@ $iconArg = @()
 if (Test-Path $icon) { $iconArg = @("/win32icon:$icon") }
 
 # A running copy keeps its exe locked, but a locked file can still be renamed: move it aside.
-Get-ChildItem $bin -Filter 'BBSystemTracker.old-*.exe' | ForEach-Object { Remove-Item $_.FullName -ErrorAction SilentlyContinue }
-$main = Join-Path $bin 'BBSystemTracker.exe'
+Get-ChildItem $bin -Filter "$exeName.old-*.exe" | ForEach-Object { Remove-Item $_.FullName -ErrorAction SilentlyContinue }
+$main = Join-Path $bin "$exeName.exe"
 if (Test-Path $main) {
     try { [IO.File]::Open($main, 'Open', 'ReadWrite', 'None').Dispose() }
-    catch { Move-Item $main (Join-Path $bin ('BBSystemTracker.old-{0}.exe' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))) }
+    catch { Move-Item $main (Join-Path $bin ('{0}.old-{1}.exe' -f $exeName, (Get-Date -Format 'yyyyMMdd-HHmmss'))) }
 }
 
 # x64: the library ships separate x64 and x86 builds; this app takes the x64 one.
-& $csc /nologo /optimize+ /target:winexe /platform:x64 $refs $iconArg "/win32manifest:$root\src\app.manifest" "/out:$main" $app
-if ($LASTEXITCODE -ne 0) { throw 'csc failed building BBSystemTracker.exe' }
+# Built in a side folder, then moved in: the debug copy never sees a half-written exe.
+$fresh = Join-Path $bin "new\$exeName.exe"
+New-Item -ItemType Directory -Force (Split-Path $fresh) | Out-Null
+& $csc /nologo /optimize+ /target:winexe /platform:x64 $refs $iconArg "/win32manifest:$root\src\app.manifest" "/out:$fresh" $app $extra
+if ($LASTEXITCODE -ne 0) { throw "csc failed building $exeName.exe" }
+Move-Item $fresh $main -Force
+if ($Debug) { $buildLock.ReleaseMutex(); $buildLock.Dispose() }
 
 if ($Tests) {
     $t = Join-Path $root 'tests'

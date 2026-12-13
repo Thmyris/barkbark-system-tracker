@@ -333,7 +333,7 @@ namespace BarkBarkTracker
 
     public sealed class NetTrace : IDisposable
     {
-        public static string SessionName = "BBSystemTracker Network";
+        public static string SessionName = App.IsDebug ? "BBSystemTracker Debug Network" : "BBSystemTracker Network";
         static readonly Guid KernelNetwork = new Guid("7DD42A49-5329-4832-8DFD-43D979153A88");
 
         [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern int StartTraceW(out ulong handle, string name, IntPtr props);

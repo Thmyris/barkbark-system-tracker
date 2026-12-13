@@ -16,7 +16,19 @@ namespace BarkBarkTracker
     {
         public const string Name = "BarkBark System Tracker";
         public const string Version = "0.22";
+#if DEBUGBUILD
+        // The debug copy (build.ps1 -Debug, rebuilt after every commit): its own exe, data folder,
+        // network session and startup task, so it runs beside the installed one. No updates.
+        public const bool IsDebug = true;
+        public const string Short = "BBSystemTrackerDebug";
+        public static readonly string Build = DebugInfo.Commit + ", built " + DebugInfo.Built;
+#else
+        public const bool IsDebug = false;
         public const string Short = "BBSystemTracker";
+        public static readonly string Build = "";
+#endif
+        // The window's title: "BarkBark System Tracker (debug 84686cb, built 13 Dec 21:40)" in the debug copy.
+        public static string Title { get { return IsDebug ? Name + " (debug " + Build + ")" : Name; } }
 
         // %LOCALAPPDATA%\BBSystemTracker: settings and log. Tests point it elsewhere.
         public static string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Short);

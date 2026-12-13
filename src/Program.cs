@@ -16,8 +16,23 @@ namespace BarkBarkTracker
             AppDomain.CurrentDomain.AssemblyResolve += ResolveFromAppDir;
             Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e) { Log.Write(e.Exception); };
             AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e) { Log.Write(e.ExceptionObject as Exception); };
+            // A debug restart: wait for the old copy to close (it holds the single-instance lock).
+            int at = Array.IndexOf(args, "/after");
+            int oldPid;
+            if (at >= 0 && at + 1 < args.Length && int.TryParse(args[at + 1], out oldPid))
+            {
+                try { System.Diagnostics.Process.GetProcessById(oldPid).WaitForExit(15000); }
+                catch (ArgumentException) { }   // already gone
+            }
+            int behind = Array.IndexOf(args, "/behind");
+            long hwnd;
+            if (behind >= 0 && behind + 1 < args.Length && long.TryParse(args[behind + 1], out hwnd))
+            {
+                MainForm.ShowQuietly = true;
+                MainForm.ShowBehind = new IntPtr(hwnd);
+            }
             bool created;
-            using (Mutex one = new Mutex(true, "BarkBarkSystemTracker.SingleInstance", out created))
+            using (Mutex one = new Mutex(true, App.IsDebug ? "BarkBarkSystemTracker.Debug.SingleInstance" : "BarkBarkSystemTracker.SingleInstance", out created))
             {
                 if (!created)
                 {

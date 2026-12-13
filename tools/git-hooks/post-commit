@@ -1,0 +1,9 @@
+#!/bin/sh
+# After every commit: rebuild the debug copy (debug\BBSystemTrackerDebug.exe) in the background, so
+# it always has the latest code. A running debug copy restarts into the new build by itself.
+# Turned on with: git config core.hooksPath tools/git-hooks
+root="$(git rev-parse --show-toplevel)"
+mkdir -p "$root/debug"
+( powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden \
+    -File "$root/build.ps1" -Debug > "$root/debug/build.log" 2>&1 & ) >/dev/null 2>&1
+exit 0

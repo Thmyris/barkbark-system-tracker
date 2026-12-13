@@ -5,3 +5,4 @@ release/out/
 *.pdb
 __pycache__/
 .env
+debug/

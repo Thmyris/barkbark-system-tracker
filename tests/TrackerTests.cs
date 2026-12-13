@@ -85,6 +85,7 @@ static class TrackerTests
             Step("apps", TestApps);
             Step("startup apps", TestStartupApps);
             Step("activity", TestActivity);
+            Step("debug copy", TestDebugBuildWatch);
             Step("pages", TestPages);
             Step("small window", TestSmallWindow);
             Step("updates", TestUpdates);
@@ -816,6 +817,23 @@ static class TrackerTests
         Ui(delegate { form.Size = new Size(1600, 900); });
         Thread.Sleep(300);
         Ui(delegate { Picture("overview-1600"); form.Size = new Size(1180, 780); });
+    }
+
+    // The debug copy's "a new build is in place" check (the restart itself opens a window: not run here).
+    static void TestDebugBuildWatch()
+    {
+        string exe = Path.Combine(outDir, "fake-debug.exe");
+        File.WriteAllText(exe, "x");
+        DateTime written = DateTime.UtcNow.AddSeconds(-10);
+        File.SetLastWriteTimeUtc(exe, written);
+        DateTime now = DateTime.UtcNow;
+        bool same = MainForm.NewBuildReady(exe, written, now, false);
+        bool newer = MainForm.NewBuildReady(exe, written.AddMinutes(-5), now, false);
+        bool building = MainForm.NewBuildReady(exe, written.AddMinutes(-5), now, true);
+        bool fresh = MainForm.NewBuildReady(exe, written.AddMinutes(-5), written.AddSeconds(1), false);
+        bool missing = MainForm.NewBuildReady(exe + ".none", written.AddMinutes(-5), now, false);
+        Check("debug copy", "restarts only for a newer exe, settled for 2 s, with no build running", !same && newer && !building && !fresh && !missing,
+              same + " " + newer + " " + building + " " + fresh + " " + missing);
     }
 
     // The Startup page on made-up Run keys and a folder under tests\out (never the real ones),

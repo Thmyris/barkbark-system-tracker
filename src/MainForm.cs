@@ -18,6 +18,10 @@ namespace BarkBarkTracker
         // ---- for the tests ----
         internal static bool TestMode = false;                    // no update check, no device timer
         internal static bool StartMinimized;                      // /minimized: started by Start with Windows
+        internal static bool ShowQuietly;                         // /behind: a debug restart while you were in another window
+        internal static IntPtr ShowBehind;                        // ...and the window it was under
+
+        protected override bool ShowWithoutActivation { get { return ShowQuietly; } }
         internal static Func<List<Device>> ScanDevices = Devices.Scan;
 
         readonly DateTime started = DateTime.Now;
@@ -49,7 +53,7 @@ namespace BarkBarkTracker
         public MainForm()
         {
             using (Graphics g = CreateGraphics()) Theme.Scale = g.DpiX / 96f;
-            Text = App.Name;
+            Text = App.Title;
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             BackColor = Theme.Back;
             ForeColor = Theme.Text;
@@ -95,6 +99,7 @@ namespace BarkBarkTracker
             BuildMenus();
             BuildOverview();
 
+            if (App.IsDebug && !TestMode) StartWatchingBuilds();
             deviceTimer.Interval = 5000;
             deviceTimer.Tick += delegate { ScanDevicesAsync(); };
             devChangeTimer.Interval = 700;
@@ -105,7 +110,7 @@ namespace BarkBarkTracker
             clockTimer.Tick += delegate { header.Invalidate(); };
             clockTimer.Start();
 
-            AddLog("Started", App.Name + " v" + App.Version, admin ? "Running as administrator" : "Not running as administrator");
+            AddLog("Started", App.Name + " v" + App.Version + (App.IsDebug ? " debug " + App.Build : ""), admin ? "Running as administrator" : "Not running as administrator");
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -117,6 +122,8 @@ namespace BarkBarkTracker
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            if (ShowQuietly && ShowBehind != IntPtr.Zero)   // back where the old copy was in the window stack
+                SetWindowPos(Handle, ShowBehind, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);   // no size, no move, no activate
             sensors = new Sensors();
             sensors.Updated += delegate(Snapshot s) { Post(delegate { OnSnapshot(s); }); };
             sensors.Failed += delegate(Exception ex) { Post(delegate { AddLog("Error", "Sensors could not start", ex.Message); }); };
@@ -171,6 +178,66 @@ namespace BarkBarkTracker
                 Activate();   // the user started a second copy: bring this one up instead
             }
             base.WndProc(ref m);
+        }
+
+        // ---- the debug copy: restart into each new build ----
+        // build.ps1 -Debug runs after every commit and replaces the exe (the running one is renamed
+        // aside). When the new exe is in place and the build has finished, this copy starts it and
+        // closes. The new one opens where this one was: minimized if it was, and behind the window
+        // you are using unless this was it.
+
+        public const string BuildMutex = "BBSystemTrackerDebugBuild";   // held by build.ps1 -Debug while it builds
+        readonly Timer buildTimer = new Timer();
+        DateTime builtStamp;
+        bool restartFailed;
+
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+
+        static string DebugExe { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, App.Short + ".exe"); } }
+
+        void StartWatchingBuilds()
+        {
+            builtStamp = File.GetLastWriteTimeUtc(DebugExe);
+            buildTimer.Interval = 2000;
+            buildTimer.Tick += delegate
+            {
+                bool building;
+                System.Threading.Mutex m;
+                building = System.Threading.Mutex.TryOpenExisting(BuildMutex, out m);
+                if (m != null) m.Dispose();
+                if (!restartFailed && NewBuildReady(DebugExe, builtStamp, DateTime.UtcNow, building)) RestartIntoNewBuild();
+            };
+            buildTimer.Start();
+        }
+
+        // A newer exe than the one running, not written in the last 2 s, and no build still going.
+        internal static bool NewBuildReady(string exe, DateTime runningStamp, DateTime nowUtc, bool building)
+        {
+            if (building || !File.Exists(exe)) return false;
+            DateTime t = File.GetLastWriteTimeUtc(exe);
+            return t > runningStamp && nowUtc - t > TimeSpan.FromSeconds(2);
+        }
+
+        void RestartIntoNewBuild()
+        {
+            buildTimer.Stop();
+            bool front = GetForegroundWindow() == Handle;
+            string args = "/after " + Process.GetCurrentProcess().Id + (WindowState == FormWindowState.Minimized ? " " + Startup.Argument : "");
+            if (!front) args += " /behind " + GetWindow(Handle, 3 /* GW_HWNDPREV: the window above this one */).ToInt64();
+            try
+            {
+                Process.Start(new ProcessStartInfo(DebugExe, args) { UseShellExecute = false });   // already elevated: no prompt
+            }
+            catch (Exception ex)
+            {
+                restartFailed = true;
+                Log.Write(ex);
+                AddLog("Debug", "New build ready", "Restart the app to load it");
+                return;
+            }
+            Close();
         }
 
         // ---- a second copy shows the first ----
@@ -1208,7 +1275,8 @@ namespace BarkBarkTracker
                 Graphics g = e.Graphics;
                 g.Clear(BackColor);
                 int pad = Theme.Px(16);
-                TextRenderer.DrawText(g, App.Name, title, new Point(pad, Theme.Px(10)), Theme.Text, TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, App.IsDebug ? App.Name + "  DEBUG" : App.Name, title, new Point(pad, Theme.Px(10)), Theme.Text, TextFormatFlags.NoPrefix);
+                if (App.IsDebug) TextRenderer.DrawText(g, App.Build, small, new Point(pad + TextRenderer.MeasureText(g, App.Name + "  DEBUG", title).Width + Theme.Px(6), Theme.Px(17)), Theme.Warn, TextFormatFlags.NoPrefix);
                 DateTime boot = BootTime;
                 string up = "PC up " + Fmt.Span(DateTime.Now - boot) + "  ·  since " + Fmt.When(boot);
                 TextRenderer.DrawText(g, up, small, new Point(pad, Theme.Px(36)), Theme.SubText, TextFormatFlags.NoPrefix);
@@ -1359,6 +1427,7 @@ namespace BarkBarkTracker
             {
                 if (pendingRelease != null) AskAndUpdate(pendingRelease); else CheckForUpdate(true);
             });
+            updateItem.Visible = !App.IsDebug;   // the debug copy follows the code, not releases
             helpMenu.Items.Add(updateItem);
             helpMenu.Items.Add(new ToolStripMenuItem("Open data folder", null, delegate
             {
@@ -1405,7 +1474,7 @@ namespace BarkBarkTracker
 
         void AutoCheckForUpdate()
         {
-            if (Updater.InSourceTree(UpdateAppDir) || Settings.Get("update.auto") == "off") return;
+            if (App.IsDebug || Updater.InSourceTree(UpdateAppDir) || Settings.Get("update.auto") == "off") return;
             long lastCheck;
             if (long.TryParse(Settings.Get("update.checked"), NumberStyles.Integer, CultureInfo.InvariantCulture, out lastCheck) &&
                 DateTime.UtcNow.Ticks - lastCheck >= 0 && DateTime.UtcNow.Ticks - lastCheck < Updater.CheckEvery.Ticks) return;
