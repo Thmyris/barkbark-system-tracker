@@ -863,6 +863,22 @@ static class TrackerTests
               Settings.Get("zoom") != "fit", (Settings.Get("zoom") ?? "") + " dash " + Ui(delegate { return form.Dash.Zoom; }).ToString("0.000") + " fitZ " + fitZ.ToString("0.000") + " fits " + Ui(delegate { return form.ZoomFits; }));
         Ui(delegate { form.SetZoom(null); });
         Check("zoom", "Ctrl+0 / Fit: back to fitting", Ui(delegate { return form.ZoomFits && form.ZoomFitItem.Checked && Math.Abs(form.Dash.Zoom - fitZ) < 0.06f; }), "");
+
+        // your screen: 3440×1440, a maximized window (the test runs at your scaling, sizes are real pixels)
+        Ui(delegate { form.Size = new Size(3440, 1400); form.SetZoom(null); });
+        Thread.Sleep(400);
+        float wideZ = Ui(delegate { return form.Dash.Zoom; });
+        int wideCols = Ui(delegate { return form.Dash.ColumnCount; });
+        bool wideFits = Ui(delegate { return form.Dash.Height <= form.overviewPageForTests.ClientSize.Height; });
+        Ui(delegate { Picture("overview-fit-wide"); });
+        // the fit settles: it doesn't keep switching zoom (the header grows with it)
+        HashSet<string> seen = new HashSet<string>();
+        for (int i = 0; i < 30; i++) { seen.Add(Ui(delegate { return form.Dash.Zoom.ToString("0.00") + "/" + form.Dash.Height; })); Thread.Sleep(100); }
+        Check("zoom", "the header and tabs grow with the zoom", Ui(delegate { return Math.Abs(form.HeaderHeightForTests - Theme.Scale * form.Dash.Zoom * 104) < 3; }),
+              Ui(delegate { return form.HeaderHeightForTests + " px"; }));
+        Check("zoom", "the fitted zoom stays put", seen.Count == 1, string.Join(", ", new List<string>(seen).ToArray()));
+        Check("zoom", "on a 3440×1440 screen the text is at least 1.5× the unzoomed size and it all fits", wideFits && wideZ >= 1.5f,
+              "zoom " + wideZ.ToString("0.00") + " × scaling " + Theme.Scale.ToString("0.00") + ", " + wideCols + " columns");
         Ui(delegate { form.Size = new Size(1180, 780); });
     }
 
@@ -1014,7 +1030,13 @@ static class TrackerTests
     {
         using (Bitmap b = new Bitmap(form.ClientSize.Width, form.ClientSize.Height))
         {
-            form.DrawToBitmap(b, new Rectangle(Point.Empty, form.ClientSize));
+            // each part at its own place: Form.DrawToBitmap adds the title bar and shifts what's under it
+            using (Graphics g = Graphics.FromImage(b)) g.Clear(Theme.Back);
+            for (int i = form.Controls.Count - 1; i >= 0; i--)
+            {
+                Control c = form.Controls[i];
+                if (c.Visible && c.Width > 0 && c.Height > 0) c.DrawToBitmap(b, c.Bounds);
+            }
             b.Save(Path.Combine(outDir, name + ".png"), System.Drawing.Imaging.ImageFormat.Png);
         }
     }

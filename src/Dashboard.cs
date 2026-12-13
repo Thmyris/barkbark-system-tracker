@@ -113,6 +113,7 @@ namespace BarkBarkTracker
 
         float zoom = 1f;
         public const float MinZoom = 0.7f, MaxZoom = 3f;
+        public event Action ZoomChanged;
 
         public float Zoom
         {
@@ -123,6 +124,7 @@ namespace BarkBarkTracker
                 if (Math.Abs(z - zoom) < 0.001f) return;
                 zoom = z;
                 MakeFonts();
+                if (ZoomChanged != null) ZoomChanged();
                 Relayout();
                 Invalidate();
             }
@@ -145,25 +147,37 @@ namespace BarkBarkTracker
         // The largest zoom at which every subject still gets its own column and everything fits in
         // width × height (a screen without scrolling). If no zoom keeps the columns side by side, the
         // largest that fits the height.
-        public float FitZoom(int width, int height)
+        // chromePerZoom: what else in the window grows with the zoom (header, tabs), in pixels at zoom 1.
+        public float FitZoom(int width, int height, float chromePerZoom = 0)
         {
-            float keep = zoom, best = MinZoom, bestAny = -1;
-            int groupCount = Groups().Count;
+            float keep = zoom;
             try
             {
                 for (float z = MaxZoom; z >= MinZoom - 0.001f; z -= 0.05f)
                 {
                     zoom = z;
-                    int cols, h = Measure(width, null, out cols);
-                    if (h > height) continue;
-                    if (bestAny < 0) bestAny = z;
-                    if (cols >= groupCount) { best = z; break; }
-                    best = -1;
+                    if (ColumnsThatFit(width, height - (int)Math.Ceiling(chromePerZoom * z)) > 0) return z;
                 }
             }
             finally { zoom = keep; }
-            return best > 0 ? best : bestAny > 0 ? bestAny : MinZoom;
+            return MinZoom;
         }
+
+        // The height the overview has without scrolling (set by the window); 0: unknown.
+        public int FitHeight;
+
+        // At the current zoom: the fewest columns (one per group or more) whose layout fits in
+        // width x height, or 0 when none does. More columns than groups: the cards flow down one
+        // column and on into the next, in order, like a newspaper.
+        int ColumnsThatFit(int width, int height)
+        {
+            int groups = Groups().Count, max = MaxColumns(width), cols;
+            for (int c = Math.Min(groups, max); c <= max; c++)
+                if (Measure(width, null, out cols, c, height) <= height) return c;
+            return 0;
+        }
+
+        int MaxColumns(int width) { return Math.Max(1, (Math.Max(MinColumn + 2 * Pad, width) - Pad) / (MinColumn + Pad)); }
 
         public IList<Card> Cards { get { return cards; } }
 
@@ -221,13 +235,15 @@ namespace BarkBarkTracker
         // shortest column.
         public void Relayout()
         {
-            int cols;
+            int cols, want = FitHeight > 0 ? ColumnsThatFit(ClientSize.Width, FitHeight) : 0;
             Rectangle[] at = new Rectangle[cards.Count];
-            int total = Measure(ClientSize.Width, at, out cols);
+            int total = Measure(ClientSize.Width, at, out cols, want, FitHeight);
             boxes.Clear();
             boxes.AddRange(at);
             if (Height != total) Height = total;
         }
+
+        public int ColumnCount { get { int c = 0; foreach (Rectangle r in boxes) if (!r.IsEmpty && r.Y == Pad) c++; return c; } }
 
         // Each group's cards, in order of first appearance.
         List<List<int>> Groups()
@@ -244,27 +260,75 @@ namespace BarkBarkTracker
         }
 
         // Lays the cards out for a width at the current zoom: their boxes (when at is given), the
-        // columns used, and the total height.
-        int Measure(int clientWidth, Rectangle[] at, out int cols)
+        // columns used, and the total height. columns 0 or up to one per group: each group a column
+        // when they all fit, else whole groups to the shortest column. More: the cards flow in order,
+        // a column at a time, each filled up to limit before the next.
+        int Measure(int clientWidth, Rectangle[] at, out int cols, int columns, int limit)
         {
             int pad = Pad, width = Math.Max(MinColumn + 2 * pad, clientWidth);
             List<List<int>> groups = Groups();
-            cols = Math.Max(1, Math.Min(Math.Max(1, groups.Count), (width - pad) / (MinColumn + pad)));
+            int max = MaxColumns(clientWidth);
+            bool flow = columns > groups.Count && columns <= max && limit > 0;
+            cols = flow ? columns : Math.Max(1, Math.Min(Math.Max(1, groups.Count), max));
             int cw = (width - pad * (cols + 1)) / cols;
             int[] colY = new int[cols];
             for (int i = 0; i < cols; i++) colY[i] = pad;
-            for (int gi = 0; gi < groups.Count; gi++)
+            if (flow)
             {
-                int best = 0;
-                if (cols >= groups.Count) best = gi;
-                else for (int i = 1; i < cols; i++) if (colY[i] < colY[best]) best = i;
-                foreach (int k in groups[gi])
+                // balance: the lowest column height at which the cards still fit in these columns
+                // units that never split: a card and its "by app" card below it
+                List<List<int>> units = new List<List<int>>();
+                List<int> unitH = new List<int>();
+                foreach (List<int> g in groups)
+                    for (int i = 0; i < g.Count; i++)
+                    {
+                        int h = HeightOf(cards[g[i]], cw);
+                        bool attach = i > 0 && cards[g[i]].Key != null && cards[g[i]].Key.EndsWith("apps", StringComparison.Ordinal);
+                        if (attach) { units[units.Count - 1].Add(g[i]); unitH[unitH.Count - 1] += h + pad; }
+                        else { units.Add(new List<int> { g[i] }); unitH.Add(h); }
+                    }
+                // balance: the lowest column height at which the units still fit in these columns
+                int lo = 0, hi = limit;
+                foreach (int h in unitH) lo = Math.Max(lo, pad + h + pad);
+                if (lo <= hi)
                 {
-                    int h = HeightOf(cards[k], cw);
-                    if (at != null) at[k] = new Rectangle(pad + best * (cw + pad), colY[best], cw, h);
-                    colY[best] += h + pad;
+                    while (lo < hi)
+                    {
+                        int mid = (lo + hi) / 2, used = 1, y = pad;
+                        foreach (int h in unitH)
+                        {
+                            if (y > pad && y + h > mid) { used++; y = pad; }
+                            y += h + pad;
+                        }
+                        if (used <= cols) hi = mid; else lo = mid + 1;
+                    }
+                    limit = lo;
+                }
+                int col = 0;
+                for (int u = 0; u < units.Count; u++)
+                {
+                    if (colY[col] > pad && colY[col] + unitH[u] > limit && col < cols - 1) col++;
+                    foreach (int k in units[u])
+                    {
+                        int h = HeightOf(cards[k], cw);
+                        if (at != null) at[k] = new Rectangle(pad + col * (cw + pad), colY[col], cw, h);
+                        colY[col] += h + pad;
+                    }
                 }
             }
+            else
+                for (int gi = 0; gi < groups.Count; gi++)
+                {
+                    int best = 0;
+                    if (cols >= groups.Count) best = gi;
+                    else for (int i = 1; i < cols; i++) if (colY[i] < colY[best]) best = i;
+                    foreach (int k in groups[gi])
+                    {
+                        int h = HeightOf(cards[k], cw);
+                        if (at != null) at[k] = new Rectangle(pad + best * (cw + pad), colY[best], cw, h);
+                        colY[best] += h + pad;
+                    }
+                }
             int total = pad;
             foreach (int y in colY) total = Math.Max(total, y);
             return total;

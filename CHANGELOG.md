@@ -8,7 +8,8 @@ app's update box shows as "What's new").
 
 - **Shows which apps make the bursts:** under each disk and network pattern, the apps that
   were busy in its busy seconds, with their share.
-- **Overview fits your window:** it zooms to fill the window without scrolling. Ctrl + mouse
+- **Overview fits your window:** it zooms to fill the window without scrolling, header and
+  tabs included, and uses more columns on wide screens so the text gets bigger. Ctrl + mouse
   wheel or Ctrl +/- to zoom yourself, Ctrl+0 to fit again.
 - **One font and more colour:** Inconsolata (or Consolas) everywhere, and a colour for each
   part: CPU, GPU, memory, disks, network, reads and writes, burst kinds.

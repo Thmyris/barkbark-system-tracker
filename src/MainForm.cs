@@ -41,6 +41,7 @@ namespace BarkBarkTracker
 
         readonly Header header;
         readonly TabBar tabs;
+        internal int HeaderHeightForTests { get { return header.Height + tabs.Height; } }
         readonly Panel overviewPage;
         internal Panel overviewPageForTests { get { return overviewPage; } }
         internal readonly Dashboard Dash;
@@ -72,6 +73,12 @@ namespace BarkBarkTracker
             overviewPage = new DoubleBufferedPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.Back };
             overviewPage.Controls.Add(Dash);
             overviewPage.Resize += delegate { FitDashboard(); };
+            // after the layout pass the change may come from: inside it, the new heights would be undone
+            Dash.ZoomChanged += delegate
+            {
+                if (IsHandleCreated) BeginInvoke((MethodInvoker)delegate { header.Zoom = Dash.Zoom; tabs.Zoom = Dash.Zoom; });
+                else { header.Zoom = Dash.Zoom; tabs.Zoom = Dash.Zoom; }
+            };
             LoadZoom();
             Dash.MouseWheel += OnOverviewWheel;
             overviewPage.MouseWheel += OnOverviewWheel;
@@ -281,6 +288,7 @@ namespace BarkBarkTracker
 
         void FitDashboard()
         {
+            Dash.FitHeight = overviewPage.ClientSize.Height;
             if (ZoomFits) FitZoom(true);
             int w = overviewPage.ClientSize.Width;
             if (w > 0 && Dash.Width != w) Dash.Width = w;
@@ -300,7 +308,9 @@ namespace BarkBarkTracker
             int w = overviewPage.ClientSize.Width, h = overviewPage.ClientSize.Height;
             if (w <= 0 || h <= 0) return;
             if (overviewPage.VerticalScroll.Visible) w += SystemInformation.VerticalScrollBarWidth;   // it goes away once it fits
-            float z = Dash.FitZoom(w, h);
+            // the header and tabs grow with the zoom as well: fit them all in the window
+            h += header.Height + tabs.Height;
+            float z = Dash.FitZoom(w, h, Theme.Scale * (Header.BaseHeight + TabBar.BaseHeight));
             if (force || z < Dash.Zoom - 0.001f || z > Dash.Zoom * 1.06f) Dash.Zoom = z;
         }
 
@@ -1341,7 +1351,24 @@ namespace BarkBarkTracker
         sealed class Header : Control
         {
             readonly MainForm form;
-            readonly Font title = Theme.Ui(13f, FontStyle.Bold), small = Theme.Ui(9f), smallBold = Theme.Ui(9f, FontStyle.Bold);
+            Font title = Theme.Ui(13f, FontStyle.Bold), small = Theme.Ui(9f), smallBold = Theme.Ui(9f, FontStyle.Bold);
+            float zoom = 1f;
+            int Z(float v) { return (int)Math.Round(v * Theme.Scale * zoom); }
+            public const int BaseHeight = 64;
+
+            // Follows the overview's zoom, so the header's text is as large as the cards'.
+            public float Zoom
+            {
+                get { return zoom; }
+                set
+                {
+                    zoom = value;
+                    foreach (Font f in new[] { title, small, smallBold }) f.Dispose();
+                    title = Theme.Ui(13f * zoom, FontStyle.Bold); small = Theme.Ui(9f * zoom); smallBold = Theme.Ui(9f * zoom, FontStyle.Bold);
+                    Height = Z(BaseHeight);
+                    Invalidate();
+                }
+            }
             public long ReadMs;
             // the menu buttons at the right, left to right
             readonly string[] labels = { "Options ▾", "Help ▾" };
@@ -1362,34 +1389,34 @@ namespace BarkBarkTracker
             {
                 Graphics g = e.Graphics;
                 g.Clear(BackColor);
-                int pad = Theme.Px(16);
-                TextRenderer.DrawText(g, App.IsDebug ? App.Name + "  DEBUG" : App.Name, title, new Point(pad, Theme.Px(10)), Theme.Text, TextFormatFlags.NoPrefix);
-                if (App.IsDebug) TextRenderer.DrawText(g, App.Build, small, new Point(pad + TextRenderer.MeasureText(g, App.Name + "  DEBUG", title).Width + Theme.Px(6), Theme.Px(17)), Theme.Warn, TextFormatFlags.NoPrefix);
+                int pad = Z(16);
+                TextRenderer.DrawText(g, App.IsDebug ? App.Name + "  DEBUG" : App.Name, title, new Point(pad, Z(10)), Theme.Text, TextFormatFlags.NoPrefix);
+                if (App.IsDebug) TextRenderer.DrawText(g, App.Build, small, new Point(pad + TextRenderer.MeasureText(g, App.Name + "  DEBUG", title).Width + Z(6), Z(17)), Theme.Warn, TextFormatFlags.NoPrefix);
                 DateTime boot = BootTime;
                 string up = "PC up " + Fmt.Span(DateTime.Now - boot) + "  ·  since " + Fmt.When(boot);
-                TextRenderer.DrawText(g, up, small, new Point(pad, Theme.Px(36)), Theme.SubText, TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, up, small, new Point(pad, Z(36)), Theme.SubText, TextFormatFlags.NoPrefix);
 
                 // right side: the menu buttons, then the admin state
                 int right = Width - pad;
                 for (int i = labels.Length - 1; i >= 0; i--)
                 {
                     Size hs = TextRenderer.MeasureText(g, labels[i], smallBold);
-                    boxes[i] = new Rectangle(right - hs.Width - Theme.Px(12), (Height - Theme.Px(28)) / 2, hs.Width + Theme.Px(12), Theme.Px(28));
+                    boxes[i] = new Rectangle(right - hs.Width - Z(12), (Height - Z(28)) / 2, hs.Width + Z(12), Z(28));
                     if (hot == i) using (SolidBrush b = new SolidBrush(Theme.CardHover)) g.FillRectangle(b, boxes[i]);
                     TextRenderer.DrawText(g, labels[i], smallBold, boxes[i], Theme.Text, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-                    right = boxes[i].X - Theme.Px(4);
+                    right = boxes[i].X - Z(4);
                 }
-                int left = boxes[0].X - Theme.Px(18);
+                int left = boxes[0].X - Z(18);
 
                 string state = form.admin ? "Administrator" : "Not administrator: no CPU temps, fans or disks";
                 Color sc = form.admin ? Theme.Good : Theme.Warn;
                 Size ss = TextRenderer.MeasureText(g, state, smallBold);
                 int sx = left - ss.Width;
-                using (SolidBrush b = new SolidBrush(sc)) g.FillEllipse(b, sx - Theme.Px(14), Theme.Px(12) + ss.Height / 2 - Theme.Px(4), Theme.Px(8), Theme.Px(8));
-                TextRenderer.DrawText(g, state, smallBold, new Point(sx, Theme.Px(12)), sc, TextFormatFlags.NoPrefix);
+                using (SolidBrush b = new SolidBrush(sc)) g.FillEllipse(b, sx - Z(14), Z(12) + ss.Height / 2 - Z(4), Z(8), Z(8));
+                TextRenderer.DrawText(g, state, smallBold, new Point(sx, Z(12)), sc, TextFormatFlags.NoPrefix);
                 string tracking = "Tracking " + Fmt.Span(DateTime.Now - form.started) + (ReadMs > 0 ? "  ·  read in " + ReadMs + " ms" : "");
                 Size ts = TextRenderer.MeasureText(g, tracking, small);
-                TextRenderer.DrawText(g, tracking, small, new Point(left - ts.Width, Theme.Px(36)), Theme.Dim, TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, tracking, small, new Point(left - ts.Width, Z(36)), Theme.Dim, TextFormatFlags.NoPrefix);
                 using (Pen p = new Pen(Theme.Line)) g.DrawLine(p, 0, Height - 1, Width, Height - 1);
             }
 
@@ -1735,7 +1762,23 @@ namespace BarkBarkTracker
         public readonly List<string> Items = new List<string>();
         public event Action Changed;
         int selected, hot = -1;
-        readonly Font font = Theme.Ui(10f, FontStyle.Bold);
+        Font font = Theme.Ui(10f, FontStyle.Bold);
+        float zoom = 1f;
+        int Z(float v) { return (int)Math.Round(v * Theme.Scale * zoom); }
+        public const int BaseHeight = 40;
+
+        public float Zoom
+        {
+            get { return zoom; }
+            set
+            {
+                zoom = value;
+                font.Dispose();
+                font = Theme.Ui(10f * zoom, FontStyle.Bold);
+                Height = Z(BaseHeight);
+                Invalidate();
+            }
+        }
         readonly List<Rectangle> boxes = new List<Rectangle>();
 
         public TabBar()
@@ -1755,17 +1798,17 @@ namespace BarkBarkTracker
             Graphics g = e.Graphics;
             g.Clear(BackColor);
             boxes.Clear();
-            int x = Theme.Px(10);
+            int x = Z(10);
             for (int i = 0; i < Items.Count; i++)
             {
                 Size s = TextRenderer.MeasureText(g, Items[i], font);
-                Rectangle r = new Rectangle(x, 0, s.Width + Theme.Px(16), Height);
+                Rectangle r = new Rectangle(x, 0, s.Width + Z(16), Height);
                 boxes.Add(r);
                 Color c = i == selected ? Theme.Text : i == hot ? Theme.Text : Theme.SubText;
                 TextRenderer.DrawText(g, Items[i], font, r, c, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                 if (i == selected)
-                    using (SolidBrush b = new SolidBrush(Theme.Cpu)) g.FillRectangle(b, r.X + Theme.Px(8), r.Bottom - Theme.Px(3), r.Width - Theme.Px(16), Theme.Px(3));
-                x = r.Right + Theme.Px(4);
+                    using (SolidBrush b = new SolidBrush(Theme.Cpu)) g.FillRectangle(b, r.X + Z(8), r.Bottom - Z(3), r.Width - Z(16), Z(3));
+                x = r.Right + Z(4);
             }
         }
 
