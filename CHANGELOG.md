@@ -4,7 +4,9 @@ What changed in each release. Newest first. "Unreleased" is everything
 since the last release; it becomes the next version's notes (which the
 app's update box shows as "What's new").
 
-## Unreleased (since v0.21)
+## Unreleased (since v0.22)
+
+## v0.22 (2026-12-13)
 
 - **Set an app's bandwidth alert from the Overview:** click an app in any "by app" card. The network card shows each app's own limit next to its name.
 - **Startup page:** lists the programs Windows starts when you sign in (Run keys and Startup folders), with publisher and on/off. Right-click one to turn it off or on (the same switch as Task Manager's Startup tab) or open its file location.
