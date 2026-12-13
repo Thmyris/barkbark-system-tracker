@@ -13,7 +13,7 @@ namespace BarkBarkTracker
 {
     public static class Startup
     {
-        public static string TaskName = App.IsDebug ? "BarkBark System Tracker (debug)" : "BarkBark System Tracker";   // tests use their own
+        public static string TaskName = "BarkBark System Tracker";   // tests use their own (the debug copy has none)
         public const string Argument = "/minimized";
 
         public static bool IsOn()

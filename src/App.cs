@@ -18,7 +18,8 @@ namespace BarkBarkTracker
         public const string Version = "0.22";
 #if DEBUGBUILD
         // The debug copy (build.ps1 -Debug, rebuilt after every commit): its own exe, data folder,
-        // network session and startup task, so it runs beside the installed one. No updates.
+        // network session and lock, so it runs beside the installed one. No installer, no Start with
+        // Windows, no updates.
         public const bool IsDebug = true;
         public const string Short = "BBSystemTrackerDebug";
         public static readonly string Build = DebugInfo.Commit + ", built " + DebugInfo.Built;

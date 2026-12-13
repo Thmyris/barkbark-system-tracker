@@ -131,7 +131,7 @@ namespace BarkBarkTracker
             foreach (Control p in pages) DarkScrollBars(p);
             ScanDevicesAsync();
             ScanLogitechAsync();
-            LoadStartupState();
+            if (!App.IsDebug) LoadStartupState();
             StartProcessMonitor();
             StartActivity();
             if (!TestMode)
@@ -1353,7 +1353,7 @@ namespace BarkBarkTracker
             StartupItem = new ToolStripMenuItem("Start with Windows", null, delegate { ToggleStartup(); });
             StartupItem.ToolTipText = "Starts the tracker when you sign in, as administrator, without asking.";
             StartupItem.Enabled = false;   // until we know
-            optionsMenu.Items.Add(StartupItem);
+            if (!App.IsDebug) optionsMenu.Items.Add(StartupItem);   // the debug copy never starts with Windows
             optionsMenu.ShowItemToolTips = true;
             StartupItem.ForeColor = Theme.Text;
             ToolStripMenuItem alertsItem = new ToolStripMenuItem("Bandwidth alerts...", null, delegate { EditAlerts(); });
