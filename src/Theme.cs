@@ -8,8 +8,8 @@ namespace BarkBarkTracker
 {
     public static class Theme
     {
-        // Nearly monochrome: greys, one accent for data (reads, downloads, load) and a second, paler
-        // one for the other direction (writes, uploads). Yellow and red only for warnings.
+        // Dark greys with muted colours: one per subject (titles, graphs, bars), one for reads and
+        // downloads, one for writes and uploads, one per kind of activity pattern.
         public static readonly Color Back = Color.FromArgb(0x10, 0x11, 0x13);
         public static readonly Color Bar = Color.FromArgb(0x17, 0x18, 0x1B);
         public static readonly Color Card = Color.FromArgb(0x16, 0x17, 0x1A);
@@ -20,16 +20,49 @@ namespace BarkBarkTracker
         public static readonly Color SubText = Color.FromArgb(0x8C, 0x90, 0x98);
         public static readonly Color Dim = Color.FromArgb(0x5E, 0x62, 0x6A);
 
-        public static readonly Color Accent = Color.FromArgb(0x7F, 0xB2, 0xD0);
-        public static readonly Color Accent2 = Color.FromArgb(0xA8, 0xAC, 0xB4);
-        public static readonly Color Cpu = Accent, Gpu = Accent, Ram = Accent, Net = Accent, Disk = Accent;
+        public static readonly Color Cpu = Color.FromArgb(0x6F, 0xA8, 0xDC);    // blue
+        public static readonly Color Gpu = Color.FromArgb(0x7C, 0xC7, 0x9A);    // green
+        public static readonly Color Ram = Color.FromArgb(0xB3, 0x9D, 0xDB);    // violet
+        public static readonly Color Disk = Color.FromArgb(0x5F, 0xC4, 0xB8);   // teal
+        public static readonly Color Net = Color.FromArgb(0xE0, 0xA4, 0x58);    // amber
+        public static readonly Color Peripheral = Color.FromArgb(0xD9, 0x8C, 0xB3);   // pink
+        public static readonly Color Read = Color.FromArgb(0x6F, 0xC3, 0xDF);   // reads, downloads: cyan
+        public static readonly Color Write = Color.FromArgb(0xE8, 0x92, 0x5A);  // writes, uploads: orange
+        public static readonly Color Accent = Cpu, Accent2 = Write;
         public static readonly Color Good = Color.FromArgb(0x8F, 0xC9, 0x9B);
         public static readonly Color Warn = Color.FromArgb(0xE0, 0xB0, 0x40);
         public static readonly Color Bad = Color.FromArgb(0xE5, 0x6B, 0x6B);
 
+        public static Color PatternColor(string kind)
+        {
+            switch (kind)
+            {
+                case "bursts": return Color.FromArgb(0xF0, 0xC0, 0x5A);    // yellow
+                case "batches": return Color.FromArgb(0xD0, 0x8C, 0xE0);   // magenta
+                case "steady": return Color.FromArgb(0x8F, 0xC9, 0x9B);    // green
+                case "mixed": return Color.FromArgb(0x9F, 0xB8, 0xD8);     // pale blue
+                default: return Dim;
+            }
+        }
+
+        // Inconsolata when it is installed, else Consolas (on every Windows).
+        public static readonly string FontName = Installed("Inconsolata") ? "Inconsolata" : "Consolas";
+
+        static bool Installed(string family)
+        {
+            try
+            {
+                using (System.Drawing.Text.InstalledFontCollection all = new System.Drawing.Text.InstalledFontCollection())
+                    foreach (FontFamily f in all.Families)
+                        if (string.Equals(f.Name, family, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            catch (Exception) { }
+            return false;
+        }
+
         public static Font Mono(float points, FontStyle style = FontStyle.Regular)
         {
-            return new Font("Consolas", points, style);
+            return new Font(FontName, points, style);
         }
 
         // The window is DPI-aware (system DPI, from its manifest); sizes in code are at 96 DPI.
@@ -38,7 +71,7 @@ namespace BarkBarkTracker
 
         public static Font Ui(float points, FontStyle style = FontStyle.Regular)
         {
-            return new Font("Segoe UI", points, style);
+            return Mono(points, style);   // one font everywhere: the overview, header, tabs, menus, grids, dialogs
         }
 
         public static Color TempColor(float? c)

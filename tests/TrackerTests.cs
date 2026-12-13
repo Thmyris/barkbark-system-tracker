@@ -86,6 +86,7 @@ static class TrackerTests
             Step("startup apps", TestStartupApps);
             Step("activity", TestActivity);
             Step("debug copy", TestDebugBuildWatch);
+            Step("bursts by app", TestWhoAndZoom);
             Step("pages", TestPages);
             Step("small window", TestSmallWindow);
             Step("updates", TestUpdates);
@@ -817,6 +818,52 @@ static class TrackerTests
         Ui(delegate { form.Size = new Size(1600, 900); });
         Thread.Sleep(300);
         Ui(delegate { Picture("overview-1600"); form.Size = new Size(1180, 780); });
+    }
+
+    // Which apps were busy when a disk or adapter was, and the overview's zoom.
+    static void TestWhoAndZoom()
+    {
+        AppTimeline tl = new AppTimeline();
+        DateTime t0 = new DateTime(2026, 12, 13, 22, 0, 0);
+        for (int s = 1; s <= 60; s++)
+        {
+            ProcessSnapshot ps = new ProcessSnapshot { Time = t0.AddSeconds(s) };
+            ps.Apps.Add(new AppUsage { Name = "steady.exe", IoWriteBps = 1000 });                         // writes all the time, a little
+            if (s % 10 == 0) ps.Apps.Add(new AppUsage { Name = "burst.exe", IoWriteBps = 50000000 });    // big writes every 10 s
+            if (s % 10 == 5) ps.Apps.Add(new AppUsage { Name = "other.exe", IoWriteBps = 80000000 });    // big writes, but at other times
+            tl.Add(ps);
+        }
+        // the disk's writes: active in the seconds burst.exe wrote (ticks covering s-1..s)
+        bool[] active = new bool[600];
+        DateTime end = t0.AddSeconds(60);
+        for (int i = 0; i < 600; i++)
+        {
+            DateTime at = end.AddMilliseconds(-(599 - i) * 100.0);
+            int sec = (int)Math.Ceiling((at - t0).TotalSeconds);
+            active[i] = sec % 10 == 0 && (at - t0).TotalSeconds % 1 > 0.3;   // the middle of those seconds
+        }
+        List<KeyValuePair<string, double>> who = tl.Who(active, end, 100, AppTimeline.IoWrite, 3);
+        string got = string.Join(", ", who.ConvertAll(delegate(KeyValuePair<string, double> kv) { return kv.Key + " " + (kv.Value * 100).ToString("0.0"); }).ToArray());
+        Check("bursts by app", "the app writing in the burst seconds is named first, an app busy at other times isn't", who.Count >= 1 && who[0].Key == "burst.exe" &&
+              who[0].Value > 0.99 && !who.Exists(delegate(KeyValuePair<string, double> kv) { return kv.Key == "other.exe"; }), got);
+        Check("bursts by app", "no active ticks: nobody", tl.Who(new bool[600], end, 100, AppTimeline.IoWrite, 3).Count == 0 && tl.Who(null, end, 100, 0, 3).Count == 0, "");
+
+        // zoom: fit makes the overview bigger on a big screen and keeps the four columns
+        float wide = Ui(delegate { return form.Dash.FitZoom(3440, 1340); });
+        float small = Ui(delegate { return form.Dash.FitZoom(1280, 640); });
+        Check("zoom", "fit zooms in on a big screen, out on a small one", wide > 1.3f && small < wide, "3440×1340: " + wide.ToString("0.00") + ", 1280×640: " + small.ToString("0.00"));
+        Ui(delegate { form.Size = new Size(1920, 1040); SelectTab(0); form.SetZoom(null); });
+        Thread.Sleep(400);
+        bool fits = Ui(delegate { return form.Dash.Height <= form.overviewPageForTests.ClientSize.Height; });
+        float fitZ = Ui(delegate { return form.Dash.Zoom; });
+        Ui(delegate { Picture("overview-fit-1920"); });
+        Check("zoom", "at 1920×1080 the fitted overview has no scroll bar", fits, "zoom " + fitZ.ToString("0.00"));
+        Ui(delegate { form.SetZoom(fitZ * 1.1f * 1.1f); });
+        Check("zoom", "a set zoom is kept and saved; fit again goes back", Ui(delegate { return !form.ZoomFits && Math.Abs(form.Dash.Zoom - fitZ * 1.21f) < 0.02f; }) &&
+              Settings.Get("zoom") != "fit", (Settings.Get("zoom") ?? "") + " dash " + Ui(delegate { return form.Dash.Zoom; }).ToString("0.000") + " fitZ " + fitZ.ToString("0.000") + " fits " + Ui(delegate { return form.ZoomFits; }));
+        Ui(delegate { form.SetZoom(null); });
+        Check("zoom", "Ctrl+0 / Fit: back to fitting", Ui(delegate { return form.ZoomFits && form.ZoomFitItem.Checked && Math.Abs(form.Dash.Zoom - fitZ) < 0.06f; }), "");
+        Ui(delegate { form.Size = new Size(1180, 780); });
     }
 
     // The debug copy's "a new build is in place" check (the restart itself opens a window: not run here).

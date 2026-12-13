@@ -86,7 +86,8 @@ namespace BarkBarkTracker
         public Color BigColor = Theme.Text;
         public History Graph, Graph2;          // Graph2 drawn as a thin second line (e.g. upload)
         public float GraphScale = 100;         // 0: scale to the highest value shown
-        public Color Graph2Color = Theme.Accent2;
+        public Color Graph2Color = Theme.Write;
+        public Color? GraphColor;              // the main line; default: Accent
         public List<Fact> Facts = new List<Fact>();
         public List<Meter> Meters = new List<Meter>();
         public List<Line> Lines = new List<Line>();
@@ -97,17 +98,71 @@ namespace BarkBarkTracker
     public sealed class Dashboard : Control
     {
         List<Card> cards = new List<Card>();
-        readonly Font titleFont, subFont, bigFont, textFont, boldFont;
+        // One size for everything (titles, figures, labels); bold for titles and values.
+        Font titleFont, subFont, bigFont, textFont, boldFont;
+        public const float FontPoints = 9f;
 
         public Dashboard()
         {
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
             BackColor = Theme.Back;
-            titleFont = Theme.Mono(9f, FontStyle.Bold);
-            subFont = Theme.Mono(8f);
-            bigFont = Theme.Mono(10.5f, FontStyle.Bold);
-            textFont = Theme.Mono(8.5f);
-            boldFont = Theme.Mono(8.5f, FontStyle.Bold);
+            MakeFonts();
+        }
+
+        // ---- zoom: every size and font of the overview times this ----
+
+        float zoom = 1f;
+        public const float MinZoom = 0.7f, MaxZoom = 3f;
+
+        public float Zoom
+        {
+            get { return zoom; }
+            set
+            {
+                float z = Math.Max(MinZoom, Math.Min(MaxZoom, value));
+                if (Math.Abs(z - zoom) < 0.001f) return;
+                zoom = z;
+                MakeFonts();
+                Relayout();
+                Invalidate();
+            }
+        }
+
+        int Z(float v) { return (int)Math.Round(v * Theme.Scale * zoom); }
+
+        void MakeFonts()
+        {
+            Font[] old = { titleFont, subFont, bigFont, textFont, boldFont };
+            float pt = FontPoints * zoom;
+            textFont = Theme.Mono(pt);
+            boldFont = Theme.Mono(pt, FontStyle.Bold);
+            titleFont = boldFont;
+            subFont = textFont;
+            bigFont = boldFont;
+            foreach (Font f in old) if (f != null && f != textFont && f != boldFont) f.Dispose();
+        }
+
+        // The largest zoom at which every subject still gets its own column and everything fits in
+        // width × height (a screen without scrolling). If no zoom keeps the columns side by side, the
+        // largest that fits the height.
+        public float FitZoom(int width, int height)
+        {
+            float keep = zoom, best = MinZoom, bestAny = -1;
+            int groupCount = Groups().Count;
+            try
+            {
+                for (float z = MaxZoom; z >= MinZoom - 0.001f; z -= 0.05f)
+                {
+                    zoom = z;
+                    int cols, h = Measure(width, null, out cols);
+                    if (h > height) continue;
+                    if (bestAny < 0) bestAny = z;
+                    if (cols >= groupCount) { best = z; break; }
+                    best = -1;
+                }
+            }
+            finally { zoom = keep; }
+            return best > 0 ? best : bestAny > 0 ? bestAny : MinZoom;
         }
 
         public IList<Card> Cards { get { return cards; } }
@@ -121,8 +176,8 @@ namespace BarkBarkTracker
 
         readonly List<Rectangle> boxes = new List<Rectangle>();
 
-        int Pad { get { return Theme.Px(8); } }
-        public static int MinColumn { get { return Theme.Px(300); } }
+        int Pad { get { return Z(8); } }
+        public int MinColumn { get { return Z(330); } }
 
         // Where a card is drawn (empty when it isn't shown).
         public Rectangle BoxOf(Card c)
@@ -166,8 +221,17 @@ namespace BarkBarkTracker
         // shortest column.
         public void Relayout()
         {
+            int cols;
+            Rectangle[] at = new Rectangle[cards.Count];
+            int total = Measure(ClientSize.Width, at, out cols);
             boxes.Clear();
-            int pad = Pad, width = Math.Max(MinColumn + 2 * pad, ClientSize.Width);
+            boxes.AddRange(at);
+            if (Height != total) Height = total;
+        }
+
+        // Each group's cards, in order of first appearance.
+        List<List<int>> Groups()
+        {
             List<int> order = new List<int>();
             Dictionary<int, List<int>> groups = new Dictionary<int, List<int>>();
             for (int k = 0; k < cards.Count; k++)
@@ -176,27 +240,34 @@ namespace BarkBarkTracker
                 if (!groups.TryGetValue(cards[k].Group, out g)) { groups[cards[k].Group] = g = new List<int>(); order.Add(cards[k].Group); }
                 g.Add(k);
             }
-            int cols = Math.Max(1, Math.Min(Math.Max(1, order.Count), (width - pad) / (MinColumn + pad)));
+            return order.ConvertAll(delegate(int o) { return groups[o]; });
+        }
+
+        // Lays the cards out for a width at the current zoom: their boxes (when at is given), the
+        // columns used, and the total height.
+        int Measure(int clientWidth, Rectangle[] at, out int cols)
+        {
+            int pad = Pad, width = Math.Max(MinColumn + 2 * pad, clientWidth);
+            List<List<int>> groups = Groups();
+            cols = Math.Max(1, Math.Min(Math.Max(1, groups.Count), (width - pad) / (MinColumn + pad)));
             int cw = (width - pad * (cols + 1)) / cols;
             int[] colY = new int[cols];
             for (int i = 0; i < cols; i++) colY[i] = pad;
-            Rectangle[] at = new Rectangle[cards.Count];
-            for (int gi = 0; gi < order.Count; gi++)
+            for (int gi = 0; gi < groups.Count; gi++)
             {
                 int best = 0;
-                if (cols >= order.Count) best = gi;
+                if (cols >= groups.Count) best = gi;
                 else for (int i = 1; i < cols; i++) if (colY[i] < colY[best]) best = i;
-                foreach (int k in groups[order[gi]])
+                foreach (int k in groups[gi])
                 {
                     int h = HeightOf(cards[k], cw);
-                    at[k] = new Rectangle(pad + best * (cw + pad), colY[best], cw, h);
+                    if (at != null) at[k] = new Rectangle(pad + best * (cw + pad), colY[best], cw, h);
                     colY[best] += h + pad;
                 }
             }
-            boxes.AddRange(at);
             int total = pad;
             foreach (int y in colY) total = Math.Max(total, y);
-            if (Height != total) Height = total;
+            return total;
         }
 
         protected override void OnClientSizeChanged(EventArgs e)
@@ -205,36 +276,36 @@ namespace BarkBarkTracker
             Relayout();
         }
 
-        int Inset { get { return Theme.Px(8); } }
-        int HeaderH { get { return Theme.Px(24); } }
-        int GraphH { get { return Theme.Px(38); } }
-        int FactH { get { return Theme.Px(15); } }
-        int MeterH { get { return Theme.Px(22); } }
-        int TextH { get { return Theme.Px(15); } }
-        int StripH { get { return Theme.Px(26); } }
-        int BarsH { get { return Theme.Px(18); } }
+        int Inset { get { return Z(8); } }
+        int HeaderH { get { return Z(25); } }
+        int GraphH { get { return Z(38); } }
+        int FactH { get { return Z(16); } }
+        int MeterH { get { return Z(22); } }
+        int TextH { get { return Z(16); } }
+        int StripH { get { return Z(26); } }
+        int BarsH { get { return Z(18); } }
 
         int LineH(Line l) { return l.Spans != null ? TextH : l.Bars != null ? BarsH : StripH; }
 
         int HeightOf(Card c, int width)
         {
-            int h = HeaderH + Theme.Px(4);
-            if (c.Graph != null) h += GraphH + Theme.Px(4);
-            if (c.Facts.Count > 0) h += Rows(c.Facts.Count, width) * FactH + Theme.Px(3);
+            int h = HeaderH + Z(4);
+            if (c.Graph != null) h += GraphH + Z(4);
+            if (c.Facts.Count > 0) h += Rows(c.Facts.Count, width) * FactH + Z(3);
             h += c.Meters.Count * MeterH;
             foreach (Line l in c.Lines) h += LineH(l);
             if (c.Graph == null && c.Facts.Count == 0 && c.Meters.Count == 0 && c.Lines.Count == 0) h += TextH * 2;
-            return h + Theme.Px(5);
+            return h + Z(5);
         }
 
-        int FactCols(int width) { return width >= Theme.Px(420) ? 3 : 2; }
+        int FactCols(int width) { return width >= Z(420) ? 3 : 2; }
         int Rows(int n, int width) { return (n + FactCols(width) - 1) / FactCols(width); }
 
         int MetersTop(Card c, Rectangle r)
         {
-            int y = r.Y + HeaderH + Theme.Px(4);
-            if (c.Graph != null) y += GraphH + Theme.Px(4);
-            if (c.Facts.Count > 0) y += Rows(c.Facts.Count, r.Width) * FactH + Theme.Px(3);
+            int y = r.Y + HeaderH + Z(4);
+            if (c.Graph != null) y += GraphH + Z(4);
+            if (c.Facts.Count > 0) y += Rows(c.Facts.Count, r.Width) * FactH + Z(3);
             return y;
         }
 
@@ -262,24 +333,24 @@ namespace BarkBarkTracker
             Size noteSize = c.Big.Length > 0 && c.BigNote.Length > 0 ? TextRenderer.MeasureText(g, " " + c.BigNote, subFont, Size.Empty, Plain) : Size.Empty;
             int right = r.Right - Inset;
             if (noteSize.Width > 0) { TextRenderer.DrawText(g, " " + c.BigNote, subFont, new Point(right - noteSize.Width, ty + 1), Theme.SubText, Plain); right -= noteSize.Width; }
-            if (bigSize.Width > 0) { TextRenderer.DrawText(g, c.Big, bigFont, new Point(right - bigSize.Width, ty - Theme.Px(1)), c.BigColor, Plain); right -= bigSize.Width + Theme.Px(8); }
+            if (bigSize.Width > 0) { TextRenderer.DrawText(g, c.Big, bigFont, new Point(right - bigSize.Width, ty - Z(1)), c.BigColor, Plain); right -= bigSize.Width + Z(8); }
             string title = c.Title.ToUpperInvariant();
             Size ts = TextRenderer.MeasureText(g, title, titleFont, Size.Empty, Plain);
-            TextRenderer.DrawText(g, title, titleFont, new Rectangle(x, ty, right - x, ts.Height), Theme.Text, Plain | TextFormatFlags.EndEllipsis);
-            if (c.Subtitle.Length > 0 && x + ts.Width + Theme.Px(8) < right)
-                TextRenderer.DrawText(g, c.Subtitle, subFont, new Rectangle(x + ts.Width + Theme.Px(8), ty + 1, right - x - ts.Width - Theme.Px(8), ts.Height), Theme.SubText,
+            TextRenderer.DrawText(g, title, titleFont, new Rectangle(x, ty, right - x, ts.Height), c.Accent, Plain | TextFormatFlags.EndEllipsis);
+            if (c.Subtitle.Length > 0 && x + ts.Width + Z(8) < right)
+                TextRenderer.DrawText(g, c.Subtitle, subFont, new Rectangle(x + ts.Width + Z(8), ty + 1, right - x - ts.Width - Z(8), ts.Height), Theme.SubText,
                                       Plain | TextFormatFlags.EndEllipsis);
-            int y = r.Y + HeaderH + Theme.Px(4);
+            int y = r.Y + HeaderH + Z(4);
 
             if (c.Graph != null)
             {
                 DrawGraph(g, c, new Rectangle(x, y, w, GraphH));
-                y += GraphH + Theme.Px(4);
+                y += GraphH + Z(4);
             }
 
             if (c.Facts.Count > 0)
             {
-                int cols = FactCols(r.Width), gap = Theme.Px(14), fw = (w - gap * (cols - 1)) / cols;
+                int cols = FactCols(r.Width), gap = Z(14), fw = (w - gap * (cols - 1)) / cols;
                 for (int i = 0; i < c.Facts.Count; i++)
                 {
                     Fact f = c.Facts[i];
@@ -288,9 +359,9 @@ namespace BarkBarkTracker
                     Rectangle cell = new Rectangle(x + col * (fw + gap), y + row * FactH, fw, FactH);
                     Size vs = TextRenderer.MeasureText(g, f.Value, boldFont, Size.Empty, Plain);
                     TextRenderer.DrawText(g, f.Value, boldFont, new Point(cell.Right - vs.Width, cell.Y), f.Color, Plain);
-                    TextRenderer.DrawText(g, f.Label, textFont, new Rectangle(cell.X, cell.Y, Math.Max(0, cell.Width - vs.Width - Theme.Px(6)), FactH), Theme.SubText, Plain | TextFormatFlags.EndEllipsis);
+                    TextRenderer.DrawText(g, f.Label, textFont, new Rectangle(cell.X, cell.Y, Math.Max(0, cell.Width - vs.Width - Z(6)), FactH), Theme.SubText, Plain | TextFormatFlags.EndEllipsis);
                 }
-                y += Rows(c.Facts.Count, r.Width) * FactH + Theme.Px(3);
+                y += Rows(c.Facts.Count, r.Width) * FactH + Z(3);
             }
 
             foreach (Meter m in c.Meters)
@@ -330,10 +401,10 @@ namespace BarkBarkTracker
         {
             Color text = m.Dim ? Theme.Dim : Theme.Text;
             Size ts = TextRenderer.MeasureText(g, m.Text, boldFont, Size.Empty, Plain);
-            TextRenderer.DrawText(g, m.Label, textFont, new Rectangle(r.X, r.Y + Theme.Px(1), Math.Max(0, r.Width - ts.Width - Theme.Px(8)), TextH), text, Plain | TextFormatFlags.EndEllipsis);
-            TextRenderer.DrawText(g, m.Text, boldFont, new Point(r.Right - ts.Width, r.Y + Theme.Px(1)), m.Dim ? Theme.Dim : (m.Color == Theme.Warn || m.Color == Theme.Bad ? m.Color : Theme.Text), Plain);
+            TextRenderer.DrawText(g, m.Label, textFont, new Rectangle(r.X, r.Y + Z(1), Math.Max(0, r.Width - ts.Width - Z(8)), TextH), text, Plain | TextFormatFlags.EndEllipsis);
+            TextRenderer.DrawText(g, m.Text, boldFont, new Point(r.Right - ts.Width, r.Y + Z(1)), m.Dim ? Theme.Dim : (m.Color == Theme.Warn || m.Color == Theme.Bad ? m.Color : Theme.Text), Plain);
             if (!m.Fraction.HasValue) return;
-            Rectangle track = new Rectangle(r.X, r.Y + Theme.Px(18), r.Width, Math.Max(2, Theme.Px(2)));
+            Rectangle track = new Rectangle(r.X, r.Y + Z(18), r.Width, Math.Max(2, Z(2)));
             using (SolidBrush b = new SolidBrush(Theme.Track)) g.FillRectangle(b, track);
             float f = Math.Max(0, Math.Min(1, m.Fraction.Value));
             if (f > 0)
@@ -345,7 +416,7 @@ namespace BarkBarkTracker
         void DrawBars(Graphics g, float[] bars, Rectangle r)
         {
             if (bars.Length == 0) return;
-            int h = r.Height - Theme.Px(4), gap = Math.Max(1, Theme.Px(1));
+            int h = r.Height - Z(4), gap = Math.Max(1, Z(1));
             float bw = (r.Width - gap * (bars.Length - 1)) / (float)bars.Length;
             using (SolidBrush track = new SolidBrush(Theme.Track))
             using (SolidBrush fill = new SolidBrush(Theme.Accent))
@@ -353,10 +424,10 @@ namespace BarkBarkTracker
                 for (int i = 0; i < bars.Length; i++)
                 {
                     float bx = r.X + i * (bw + gap);
-                    g.FillRectangle(track, bx, r.Y + Theme.Px(2), Math.Max(1, bw), h);
+                    g.FillRectangle(track, bx, r.Y + Z(2), Math.Max(1, bw), h);
                     float v = Math.Max(0, Math.Min(100, bars[i])) / 100f;
                     float bh = Math.Max(v > 0 ? 1 : 0, h * v);
-                    g.FillRectangle(v >= 0.9f ? hot : fill, bx, r.Y + Theme.Px(2) + h - bh, Math.Max(1, bw), bh);
+                    g.FillRectangle(v >= 0.9f ? hot : fill, bx, r.Y + Z(2) + h - bh, Math.Max(1, bw), bh);
                 }
         }
 
@@ -364,7 +435,7 @@ namespace BarkBarkTracker
         // up from the middle, writes/uploads down. Log scale, so small bursts still show beside big ones.
         void DrawStrip(Graphics g, Line l, Rectangle r)
         {
-            Rectangle area = new Rectangle(r.X, r.Y + Theme.Px(1), r.Width, r.Height - Theme.Px(3));
+            Rectangle area = new Rectangle(r.X, r.Y + Z(1), r.Width, r.Height - Z(3));
             using (SolidBrush b = new SolidBrush(Theme.Back)) g.FillRectangle(b, area);
             int mid = l.Down != null ? area.Y + area.Height / 2 : area.Bottom;
             using (Pen p = new Pen(Theme.Line)) g.DrawLine(p, area.X, mid, area.Right - 1, mid);
@@ -372,8 +443,8 @@ namespace BarkBarkTracker
             foreach (long[] a in new[] { l.Up, l.Down }) if (a != null) foreach (long v in a) if (v > peak) peak = v;
             double logPeak = Math.Log(1 + peak / 1024.0);
             int half = l.Down != null ? area.Height / 2 - 1 : area.Height - 1;
-            using (Pen up = new Pen(Theme.Accent))
-            using (Pen down = new Pen(Theme.Accent2))
+            using (Pen up = new Pen(Theme.Read))
+            using (Pen down = new Pen(Theme.Write))
                 for (int px = 0; px < area.Width; px++)
                 {
                     if (l.Up != null) Column(g, up, l.Up, px, area.Width, area.X + px, mid, -half, logPeak);
@@ -409,11 +480,11 @@ namespace BarkBarkTracker
             }
             g.SmoothingMode = SmoothingMode.AntiAlias;
             if (c.Graph2 != null) LineOf(g, c.Graph2, r, scale, c.Graph2Color, false);
-            LineOf(g, c.Graph, r, scale, c.Accent, true);
+            LineOf(g, c.Graph, r, scale, c.GraphColor ?? c.Accent, true);
             g.SmoothingMode = SmoothingMode.None;
         }
 
-        static void LineOf(Graphics g, History h, Rectangle r, float scale, Color color, bool fill)
+        void LineOf(Graphics g, History h, Rectangle r, float scale, Color color, bool fill)
         {
             if (h.Count < 2) return;
             float step = (float)r.Width / (History.Length - 1);
@@ -434,7 +505,7 @@ namespace BarkBarkTracker
                 area.Add(new PointF(pts[0].X, r.Bottom));
                 using (SolidBrush b = new SolidBrush(Color.FromArgb(40, color))) g.FillPolygon(b, area.ToArray());
             }
-            using (Pen p = new Pen(color, Theme.Scale * 1.2f)) g.DrawLines(p, pts.ToArray());
+            using (Pen p = new Pen(color, Theme.Scale * 1.2f * zoom)) g.DrawLines(p, pts.ToArray());
         }
     }
 }

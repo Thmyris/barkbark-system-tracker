@@ -72,6 +72,9 @@ namespace BarkBarkTracker
             overviewPage = new DoubleBufferedPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.Back };
             overviewPage.Controls.Add(Dash);
             overviewPage.Resize += delegate { FitDashboard(); };
+            LoadZoom();
+            Dash.MouseWheel += OnOverviewWheel;
+            overviewPage.MouseWheel += OnOverviewWheel;
 
             SensorGrid = MakeGrid(new[] { "Sensor", "Type", "Value", "Min", "Max" }, new[] { 46, 16, 14, 12, 12 });
             DeviceGrid = MakeGrid(new[] { "Device", "Type", "Plugged into / via", "Battery", "Since" }, new[] { 30, 12, 27, 12, 19 });
@@ -278,10 +281,70 @@ namespace BarkBarkTracker
 
         void FitDashboard()
         {
+            if (ZoomFits) FitZoom(true);
             int w = overviewPage.ClientSize.Width;
             if (w > 0 && Dash.Width != w) Dash.Width = w;
             // a vertical scroll bar appearing narrows the client: fit again
             if (overviewPage.ClientSize.Width != Dash.Width && overviewPage.ClientSize.Width > 0) Dash.Width = overviewPage.ClientSize.Width;
+        }
+
+        // ---- overview zoom: fit to the window (default), or set with Ctrl + wheel, Ctrl +/-; Ctrl+0 fits again ----
+
+        internal bool ZoomFits { get { string z = Settings.Get("zoom"); return z == null || z == "fit"; } }
+        internal ToolStripMenuItem ZoomFitItem;
+
+        // force: on a resize. Otherwise (every few seconds, as panels grow and shrink) only when it
+        // no longer fits, or could be 6% larger, so the text doesn't keep changing size.
+        internal void FitZoom(bool force)
+        {
+            int w = overviewPage.ClientSize.Width, h = overviewPage.ClientSize.Height;
+            if (w <= 0 || h <= 0) return;
+            if (overviewPage.VerticalScroll.Visible) w += SystemInformation.VerticalScrollBarWidth;   // it goes away once it fits
+            float z = Dash.FitZoom(w, h);
+            if (force || z < Dash.Zoom - 0.001f || z > Dash.Zoom * 1.06f) Dash.Zoom = z;
+        }
+
+        internal void SetZoom(float? z)   // null: fit to the window
+        {
+            if (z.HasValue)
+            {
+                // saved first: the new height resizes the page, and a resize while "fit" is on would fit again
+                float want = Math.Max(Dashboard.MinZoom, Math.Min(Dashboard.MaxZoom, z.Value));
+                Settings.Set("zoom", want.ToString("0.00", CultureInfo.InvariantCulture));
+                Dash.Zoom = want;
+            }
+            else Settings.Set("zoom", "fit");
+            if (ZoomFitItem != null) ZoomFitItem.Checked = ZoomFits;
+            FitDashboard();
+        }
+
+        void ZoomStep(int dir) { SetZoom(Dash.Zoom * (dir > 0 ? 1.1f : 1 / 1.1f)); }
+
+        void LoadZoom()
+        {
+            float z;
+            string s = Settings.Get("zoom");
+            if (s != null && s != "fit" && float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out z)) Dash.Zoom = z;
+        }
+
+        void OnOverviewWheel(object sender, MouseEventArgs e)
+        {
+            if ((ModifierKeys & Keys.Control) == 0) return;
+            ZoomStep(e.Delta > 0 ? 1 : -1);
+            HandledMouseEventArgs h = e as HandledMouseEventArgs;
+            if (h != null) h.Handled = true;   // not a scroll
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (tabs.Selected == 0 && (keyData & Keys.Control) != 0)
+            {
+                Keys k = keyData & Keys.KeyCode;
+                if (k == Keys.Oemplus || k == Keys.Add) { ZoomStep(1); return true; }
+                if (k == Keys.OemMinus || k == Keys.Subtract) { ZoomStep(-1); return true; }
+                if (k == Keys.D0 || k == Keys.NumPad0) { SetZoom(null); return true; }
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
         }
 
         static Control Wrap(DataGridView grid)
@@ -334,16 +397,16 @@ namespace BarkBarkTracker
 
         void BuildOverview()
         {
-            cpuCard = new Card { Key = "cpu", Title = "CPU", Graph = cpuLoad, Big = "–", BigNote = "load", Group = GroupSystem };
-            cpuAppsCard = new Card { Key = "cpuapps", Title = "CPU by app", Subtitle = "top 3 · 3 min", Empty = "Starting...", Group = GroupSystem };
-            ramCard = new Card { Key = "ram", Title = "Memory", Graph = ramUsed, Big = "–", BigNote = "used", Group = GroupSystem };
-            memAppsCard = new Card { Key = "memapps", Title = "Memory by app", Subtitle = "top 3 · 3 min", Empty = "Starting...", Group = GroupSystem };
-            vramAppsCard = new Card { Key = "vramapps", Title = "Video memory by app", Subtitle = "top 3 · 3 min", Empty = "Starting...", Group = GroupGraphics };
-            batteryCard = new Card { Key = "battery", Title = "Peripherals", Subtitle = "battery", Empty = "Looking for devices...", Group = GroupGraphics };
-            diskCard = new Card { Key = "disk", Title = "Disks", Subtitle = "60 s at 100 ms", Empty = "Reading disks...", Big = "–", BigNote = "r+w", Group = GroupStorage };
-            ioAppsCard = new Card { Key = "ioapps", Title = "I/O by app", Subtitle = "top 3 · files, disks, cache", Empty = "Starting...", Group = GroupStorage };
-            netCard = new Card { Key = "net", Title = "Network", Subtitle = "real adapters", Graph = netDown, Graph2 = netUp, GraphScale = 0, Big = "–", BigNote = "↓", Empty = "Reading adapters...", Group = GroupNetwork };
-            netAppsCard = new Card { Key = "netapps", Title = "Network by app", Subtitle = "top 3 · click: alerts", Empty = "Starting...", Group = GroupNetwork };
+            cpuCard = new Card { Key = "cpu", Title = "CPU", Graph = cpuLoad, Big = "–", BigNote = "load", Group = GroupSystem, Accent = Theme.Cpu };
+            cpuAppsCard = new Card { Key = "cpuapps", Title = "CPU by app", Subtitle = "top 3 · 3 min", Empty = "Starting...", Group = GroupSystem, Accent = Theme.Cpu };
+            ramCard = new Card { Key = "ram", Title = "Memory", Graph = ramUsed, Big = "–", BigNote = "used", Group = GroupSystem, Accent = Theme.Ram };
+            memAppsCard = new Card { Key = "memapps", Title = "Memory by app", Subtitle = "top 3 · 3 min", Empty = "Starting...", Group = GroupSystem, Accent = Theme.Ram };
+            vramAppsCard = new Card { Key = "vramapps", Title = "Video memory by app", Subtitle = "top 3 · 3 min", Empty = "Starting...", Group = GroupGraphics, Accent = Theme.Gpu };
+            batteryCard = new Card { Key = "battery", Title = "Peripherals", Subtitle = "battery", Empty = "Looking for devices...", Group = GroupGraphics, Accent = Theme.Peripheral };
+            diskCard = new Card { Key = "disk", Title = "Disks", Subtitle = "60 s at 100 ms", Empty = "Reading disks...", Big = "–", BigNote = "r+w", Group = GroupStorage, Accent = Theme.Disk };
+            ioAppsCard = new Card { Key = "ioapps", Title = "I/O by app", Subtitle = "top 3 · files, disks, cache", Empty = "Starting...", Group = GroupStorage, Accent = Theme.Disk };
+            netCard = new Card { Key = "net", Title = "Network", Subtitle = "real adapters", Graph = netDown, Graph2 = netUp, GraphScale = 0, Big = "–", BigNote = "↓", Empty = "Reading adapters...", Group = GroupNetwork, Accent = Theme.Net, GraphColor = Theme.Read };
+            netAppsCard = new Card { Key = "netapps", Title = "Network by app", Subtitle = "top 3 · click: alerts", Empty = "Starting...", Group = GroupNetwork, Accent = Theme.Net };
             LayoutCards();
         }
 
@@ -411,7 +474,7 @@ namespace BarkBarkTracker
                 {
                     History h;
                     if (!gpuLoad.TryGetValue(gf.Name, out h)) gpuLoad[gf.Name] = h = new History();
-                    gpuCards.Add(new Card { Key = "gpu" + i, Title = "GPU", Graph = h, BigNote = "load", Group = GroupGraphics });
+                    gpuCards.Add(new Card { Key = "gpu" + i, Title = "GPU", Graph = h, BigNote = "load", Group = GroupGraphics, Accent = Theme.Gpu });
                 }
                 Card c = gpuCards[i];
                 c.Title = s.Gpus.Count > 1 ? (gf.Discrete ? "GPU" : "iGPU") : "GPU";
@@ -429,7 +492,7 @@ namespace BarkBarkTracker
                 c.Meters.Clear();
                 if (gf.VramUsedMb.HasValue && gf.VramTotalMb.HasValue && gf.VramTotalMb.Value > 0)
                     c.Meters.Add(new Meter("video memory", gf.VramUsedMb.Value / gf.VramTotalMb.Value,
-                                           Fmt.Mb(gf.VramUsedMb) + " / " + Fmt.Mb(gf.VramTotalMb) + "  " + (gf.VramUsedMb.Value / gf.VramTotalMb.Value * 100).ToString("0") + "%", Theme.Accent));
+                                           Fmt.Mb(gf.VramUsedMb) + " / " + Fmt.Mb(gf.VramTotalMb) + "  " + (gf.VramUsedMb.Value / gf.VramTotalMb.Value * 100).ToString("0") + "%", Theme.Gpu));
             }
 
             // Memory
@@ -459,6 +522,7 @@ namespace BarkBarkTracker
 
         ActivityMonitor activity;
         ActivitySnapshot lastActivity;
+        int activityTicks;
         internal ActivitySnapshot LastActivity { get { return lastActivity; } }
 
         void StartActivity()
@@ -473,6 +537,7 @@ namespace BarkBarkTracker
             lastActivity = a;
             FillDisks(a);
             FillNetwork(a);
+            if (ZoomFits && ++activityTicks % 5 == 0) FitZoom(false);
             Dash.Relayout();
             Dash.Invalidate();
         }
@@ -482,19 +547,41 @@ namespace BarkBarkTracker
         static string Size_(double b) { return b <= 0 ? "–" : Fmt.Bytes((long)b); }
 
         // "R  12.4 MB/s  310 io/s  40 KB/io  0.21 ms"
-        static Line IoLine(string dir, double bps, double ops, double perOp, double ms, string unit)
+        static Line IoLine(string dir, double bps, double ops, double perOp, double ms, string unit, Color color)
         {
             bool idle = bps <= 0 && ops <= 0;
-            return Line.Text(new Span(dir + " ", S), new Span(Pad(Rate(bps), 9), idle ? D : T, !idle),
+            return Line.Text(new Span(dir + " ", idle ? S : color, true), new Span(Pad(Rate(bps), 9), idle ? D : color, !idle),
                              new Span(Pad(ops.ToString("0", CultureInfo.InvariantCulture), 5) + " " + unit + "/s", idle ? D : T),
                              new Span(Pad(Size_(perOp), 7) + "/" + unit, idle ? D : T),
                              new Span(ms >= 0 ? Pad(ms.ToString(ms < 10 ? "0.00" : "0.0", CultureInfo.InvariantCulture), 6) + "ms" : "", idle ? D : T));
         }
 
+        internal readonly AppTimeline Timeline = new AppTimeline();
+
         static Line PatternLine(string dir, Pattern p)
         {
-            Color c = p.Kind == "idle" ? D : p.Kind == "bursts" || p.Kind == "batches" ? Theme.Accent : T;
-            return Line.Text(new Span(dir + " ", S), new Span(p.Describe(), c));
+            return Line.Text(new Span(dir + " ", S), new Span(p.Describe(), Theme.PatternColor(p.Kind)));
+        }
+
+        // The pattern, then the apps that moved the most in its busy seconds:
+        // "   ← TradingView.exe 62% · claude.exe 21%"
+        void AddPattern(Card c, string dir, Pattern p, DateTime end, int field)
+        {
+            c.Lines.Add(PatternLine(dir, p));
+            if (p.Kind == "idle") return;
+            bool net = field == AppTimeline.Down || field == AppTimeline.Up;
+            if (net && (lastApps == null || !lastApps.NetworkAvailable)) { c.Lines.Add(Line.Text(new Span("   ← apps: needs admin", D))); return; }
+            List<KeyValuePair<string, double>> who = Timeline.Who(p.Active, end, Ticks.TickMs, field, 3);
+            List<Span> spans = new List<Span> { new Span("   ← ", S) };
+            if (who.Count == 0) spans.Add(new Span("no app matched", D));
+            for (int i = 0; i < who.Count; i++)
+            {
+                if (i > 0) spans.Add(new Span(" · ", D));
+                string app = who[i].Key.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? who[i].Key.Substring(0, who[i].Key.Length - 4) : who[i].Key;
+                spans.Add(new Span(app + " ", T, true));
+                spans.Add(new Span((who[i].Value * 100).ToString("0", CultureInfo.InvariantCulture) + "%", S));
+            }
+            c.Lines.Add(Line.Text(spans.ToArray()));
         }
 
         void FillDisks(ActivitySnapshot a)
@@ -511,15 +598,15 @@ namespace BarkBarkTracker
                 if (temp.HasValue) head.Add(new Span("  " + Fmt.Temp(temp), Theme.TempColor(temp)));
                 if (d.IdleMinute) { head.Add(new Span("  idle", D)); diskCard.Lines.Add(Line.Text(head.ToArray())); continue; }
                 diskCard.Lines.Add(Line.Text(head.ToArray()));
-                diskCard.Lines.Add(IoLine(" R", d.ReadBps, d.ReadIops, d.ReadBytesPerOp, d.ReadIops > 0 ? d.ReadMs : -1, "io"));
-                diskCard.Lines.Add(IoLine(" W", d.WriteBps, d.WriteIops, d.WriteBytesPerOp, d.WriteIops > 0 ? d.WriteMs : -1, "io"));
+                diskCard.Lines.Add(IoLine(" R", d.ReadBps, d.ReadIops, d.ReadBytesPerOp, d.ReadIops > 0 ? d.ReadMs : -1, "io", Theme.Read));
+                diskCard.Lines.Add(IoLine(" W", d.WriteBps, d.WriteIops, d.WriteBytesPerOp, d.WriteIops > 0 ? d.WriteMs : -1, "io", Theme.Write));
                 List<Span> busy = new List<Span> { new Span("   busy ", S), new Span(Pad(d.ActivePct.ToString("0", CultureInfo.InvariantCulture), 3) + "%", d.ActivePct >= 90 ? Theme.Warn : T, true),
                                                    new Span("  queue ", S), new Span(d.Queue.ToString(), d.Queue >= 4 ? Theme.Warn : T) };
                 foreach (VolumeInfo v in d.Volumes)
                     if (v.Total > 0) busy.Add(new Span("  " + v.Letter + " " + Fmt.Bytes(v.Free) + " free", v.Free < v.Total / 20 ? Theme.Warn : S));
                 diskCard.Lines.Add(Line.Text(busy.ToArray()));
-                diskCard.Lines.Add(PatternLine(" R", d.Read));
-                diskCard.Lines.Add(PatternLine(" W", d.Write));
+                AddPattern(diskCard, " R", d.Read, a.Time, AppTimeline.IoRead);
+                AddPattern(diskCard, " W", d.Write, a.Time, AppTimeline.IoWrite);
                 diskCard.Lines.Add(Line.Strip(d.ReadTicks, d.WriteTicks));
             }
             diskCard.Big = a.Disks.Count > 0 ? Rate(total) : "–";
@@ -562,11 +649,11 @@ namespace BarkBarkTracker
                     continue;
                 }
                 netCard.Lines.Add(Line.Text(head.ToArray()));
-                netCard.Lines.Add(IoLine(" ↓", n.DownBps, n.DownPps, n.DownPps > 0 ? n.DownBps / n.DownPps : 0, -1, "pk"));
-                netCard.Lines.Add(IoLine(" ↑", n.UpBps, n.UpPps, n.UpPps > 0 ? n.UpBps / n.UpPps : 0, -1, "pk"));
+                netCard.Lines.Add(IoLine(" ↓", n.DownBps, n.DownPps, n.DownPps > 0 ? n.DownBps / n.DownPps : 0, -1, "pk", Theme.Read));
+                netCard.Lines.Add(IoLine(" ↑", n.UpBps, n.UpPps, n.UpPps > 0 ? n.UpBps / n.UpPps : 0, -1, "pk", Theme.Write));
                 netCard.Lines.Add(Line.Text(new Span("   since up ", S), new Span("↓ " + Fmt.Bytes(n.TotalDown) + "  ↑ " + Fmt.Bytes(n.TotalUp), T)));
-                netCard.Lines.Add(PatternLine(" ↓", n.Down));
-                netCard.Lines.Add(PatternLine(" ↑", n.Up));
+                AddPattern(netCard, " ↓", n.Down, a.Time, AppTimeline.Down);
+                AddPattern(netCard, " ↑", n.Up, a.Time, AppTimeline.Up);
                 netCard.Lines.Add(Line.Strip(n.DownTicks, n.UpTicks));
             }
         }
@@ -739,6 +826,7 @@ namespace BarkBarkTracker
         internal void OnApps(ProcessSnapshot s)
         {
             lastApps = s;
+            Timeline.Add(s);
             if (tabs.Selected == 3) FillApps();
             FillAppCards();
             if (Alerts.On && s.NetworkAvailable)
@@ -797,7 +885,7 @@ namespace BarkBarkTracker
 
             cpuAppsCard.Meters.Clear();
             foreach (AppUsage a in Pick(CpuRank.Top(TopApps, now), byName))
-                cpuAppsCard.Meters.Add(new Meter(Counted(a), a.CpuPct / 100f, a.CpuPct.ToString("0.0", CultureInfo.InvariantCulture) + "%", Theme.Accent) { Tag = a.Name });
+                cpuAppsCard.Meters.Add(new Meter(Counted(a), a.CpuPct / 100f, a.CpuPct.ToString("0.0", CultureInfo.InvariantCulture) + "%", Theme.Cpu) { Tag = a.Name });
             cpuAppsCard.Empty = "No app used the CPU in the last 3 minutes.";
 
             ioAppsCard.Meters.Clear();
@@ -805,7 +893,7 @@ namespace BarkBarkTracker
             float ioMost = 1;
             foreach (AppUsage a in io) ioMost = Math.Max(ioMost, a.IoBps);
             foreach (AppUsage a in io)
-                ioAppsCard.Meters.Add(new Meter(Counted(a), a.IoBps / ioMost, "R " + Fmt.Rate(a.IoReadBps) + "  W " + Fmt.Rate(a.IoWriteBps), Theme.Accent) { Tag = a.Name });
+                ioAppsCard.Meters.Add(new Meter(Counted(a), a.IoBps / ioMost, "R " + Fmt.Rate(a.IoReadBps) + "  W " + Fmt.Rate(a.IoWriteBps), Theme.Disk) { Tag = a.Name });
             ioAppsCard.Empty = "No app read or wrote in the last 3 minutes.";
             Dash.Relayout();
             Dash.Invalidate();
@@ -1360,6 +1448,9 @@ namespace BarkBarkTracker
             alertsItem.ToolTipText = "Warns you when any app uses more network than you set.";
             alertsItem.ForeColor = Theme.Text;
             optionsMenu.Items.Add(alertsItem);
+            ZoomFitItem = new ToolStripMenuItem("Fit overview to window", null, delegate { SetZoom(null); }) { Checked = ZoomFits, ForeColor = Theme.Text };
+            ZoomFitItem.ToolTipText = "Ctrl + mouse wheel or Ctrl +/- to zoom. Ctrl+0 fits again.";
+            optionsMenu.Items.Add(ZoomFitItem);
             Alerts.Load();
             BuildAppMenu();
             BuildStartupMenu();
