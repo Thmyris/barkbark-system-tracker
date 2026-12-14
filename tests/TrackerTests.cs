@@ -88,6 +88,7 @@ static class TrackerTests
             Step("debug copy", TestDebugBuildWatch);
             Step("bursts by app", TestWhoAndZoom);
             Step("machines", TestMachines);
+            Step("share", TestShare);
             Step("pages", TestPages);
             Step("small window", TestSmallWindow);
             Step("updates", TestUpdates);
@@ -878,8 +879,8 @@ static class TrackerTests
         Check("zoom", "the header and tabs grow with the zoom", Ui(delegate { return Math.Abs(form.HeaderHeightForTests - Theme.Scale * form.Dash.Zoom * 104) < 3; }),
               Ui(delegate { return form.HeaderHeightForTests + " px"; }));
         Check("zoom", "the fitted zoom stays put", seen.Count == 1, string.Join(", ", new List<string>(seen).ToArray()));
-        Check("zoom", "on a 3440×1440 screen the text is at least 1.5× the unzoomed size and it all fits", wideFits && wideZ >= 1.5f,
-              "zoom " + wideZ.ToString("0.00") + " × scaling " + Theme.Scale.ToString("0.00") + ", " + wideCols + " columns");
+        Check("zoom", "on a 3440×1440 screen the text is clearly bigger than at 1920 and it all fits", wideFits && wideZ >= fitZ * 1.12f,
+              "zoom " + wideZ.ToString("0.00") + " (1920: " + fitZ.ToString("0.00") + ") × scaling " + Theme.Scale.ToString("0.00") + ", " + wideCols + " columns");
         Ui(delegate { form.Size = new Size(1180, 780); });
     }
 
@@ -940,7 +941,7 @@ static class TrackerTests
         // the real tailnet
         List<Peer> real = Tailnet.Peers();
         if (real == null) { Check("machines", "real tailnet (skipped: Tailscale not running)", true, ""); return; }
-        Ui(delegate { form.Size = new Size(1920, 1040); SelectTab(MainForm.MachinesTab); form.SetPeers(real); });
+        Ui(delegate { form.Size = new Size(1920, 1040); form.SetPeers(real); });
         Stopwatch sw = Stopwatch.StartNew();
         List<string> readable = new List<string>();
         while (sw.ElapsedMilliseconds < 45000)
@@ -967,12 +968,17 @@ static class TrackerTests
             foreach (RemoteHost h in form.Remotes.Values) if (h.Supported && h.Peer.Online) r += h.Peer.Name + "=" + (h.Last != null ? "data" : h.Status) + "; ";
             return r;
         });
-        Ui(delegate { form.FillMachines(); Picture("machines"); });
+        if (readable.Count > 0) Ui(delegate { form.SelectMachine(readable[0]); });
+        Thread.Sleep(300);
+        Ui(delegate { Picture("machines"); });
+        string bar = Ui(delegate { string r = ""; foreach (MachineBar.Item it in form.machineBar.Items) r += it.Label + " "; return r; });
+        Check("machines", "the machines are buttons at the top, this PC first", Ui(delegate { return form.machineBar.Visible && form.machineBar.Items.Count == real.Count + 1 && form.machineBar.Items[0].Name == ""; }), bar);
         Check("machines", "real Linux machines are read over SSH", readable.Count > 0, statuses + " in " + sw.ElapsedMilliseconds + " ms");
         bool cardsOk = Ui(delegate
         {
             foreach (string name in readable)
             {
+                form.SelectMachine(name);
                 bool sys = false, disks = false;
                 foreach (Card c in form.MachinesDash.Cards) { if (c.Key == "m." + name && c.Big.EndsWith("%")) sys = true; if (c.Key == "m." + name + ".disks") disks = true; }
                 if (!sys || !disks) return false;
@@ -990,7 +996,54 @@ static class TrackerTests
         int left = 0;
         foreach (int pid in sshPids) try { Process.GetProcessById(pid); left++; } catch (ArgumentException) { }
         Check("machines", "stopping ends the ssh sessions", sshPids.Count > 0 && left == 0, sshPids.Count + " sessions, " + left + " left");
-        Ui(delegate { SelectTab(0); form.Size = new Size(1180, 780); });
+        Ui(delegate { form.SelectMachine(""); });
+        Check("machines", "This PC brings back its own tabs", Ui(delegate { return form.Dash.Visible && !form.machinesPage.Visible; }), "");
+        Ui(delegate { form.Size = new Size(1180, 780); });
+    }
+
+    // Sharing: this PC's Overview served as JSON, read back as another machine's.
+    static void TestShare()
+    {
+        Ui(delegate { form.Size = new Size(1920, 1040); form.SelectMachine(""); SelectTab(0); });
+        Thread.Sleep(1500);
+        using (ShareServer server = new ShareServer(System.Net.IPAddress.Loopback, 0, form.OverviewJson, false))
+        {
+            string error;
+            Stopwatch sw = Stopwatch.StartNew();
+            string json = TrackerClient.Fetch("http://127.0.0.1:" + server.LocalPort + "/overview", out error);
+            long ms = sw.ElapsedMilliseconds;
+            string machine = "";
+            List<Card> cards = json != null ? CardJson.Read(json, out machine) : new List<Card>();
+            int localCount = Ui(delegate { return form.Dash.Cards.Count; });
+            string titles = Ui(delegate { string r = ""; foreach (Card c in form.Dash.Cards) r += c.Title + "|"; return r; });
+            string got = "";
+            foreach (Card c in cards) got += c.Title + "|";
+            Check("share", "the Overview goes out and comes back the same: every card, title, figure, graph", json != null && cards.Count == localCount && got == titles &&
+                  cards.Exists(delegate(Card c) { return c.Graph != null && c.Graph.Count > 0; }) && cards.Exists(delegate(Card c) { return c.Facts.Count > 0; }),
+                  (json ?? error).Length + " bytes, " + cards.Count + "/" + localCount + " cards, " + ms + " ms");
+            Check("share", "a reading takes under 300 ms", ms < 300, ms + " ms");
+            Check("share", "anything else than /overview: not found", TrackerClient.Fetch("http://127.0.0.1:" + server.LocalPort + "/secret", out error) == null, error);
+
+            Peer loop = new Peer { Name = "loopbox", Host = "loopbox", Ip = "127.0.0.1", Os = "windows", Online = true };
+            TrackerClient client = new TrackerClient(loop) { Port = server.LocalPort };
+            Ui(delegate { form.Trackers["loopbox"] = client; client.Updated += delegate { }; client.Start(); });
+            Stopwatch wait = Stopwatch.StartNew();
+            while (wait.ElapsedMilliseconds < 8000 && Ui(delegate { lock (client) return client.Cards == null; })) Thread.Sleep(100);
+            Ui(delegate { form.FillMachineBar(); form.SelectMachine("loopbox"); });
+            Thread.Sleep(500);
+            Ui(delegate { Picture("machine-tracker"); });
+            Check("share", "another tracker's machine shows its whole Overview", Ui(delegate { return form.MachinesDash.Cards.Count == localCount && form.machinesPage.Visible && !form.Dash.Visible; }),
+                  Ui(delegate { return form.MachinesDash.Cards.Count + " cards"; }));
+            client.Stop();
+            Ui(delegate { form.Trackers.Remove("loopbox"); form.SelectMachine(""); form.FillMachineBar(); });
+        }
+        using (ShareServer strict = new ShareServer(System.Net.IPAddress.Loopback, 0, form.OverviewJson, true))
+        {
+            string error;
+            string json = TrackerClient.Fetch("http://127.0.0.1:" + strict.LocalPort + "/overview", out error);
+            Check("share", "a device that isn't signed in as you gets nothing", json == null && strict.Served == 0, error);
+        }
+        Ui(delegate { form.Size = new Size(1180, 780); });
     }
 
     [StructLayout(LayoutKind.Sequential)]

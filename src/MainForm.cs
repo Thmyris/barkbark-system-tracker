@@ -67,7 +67,9 @@ namespace BarkBarkTracker
 
             header = new Header(this) { Dock = DockStyle.Top, Height = Theme.Px(64) };
             tabs = new TabBar { Dock = DockStyle.Top, Height = Theme.Px(40) };
-            tabs.Items.AddRange(new[] { "Overview", "Sensors", "Devices", "Apps", "Startup", "Log", "Machines" });
+            tabs.Items.AddRange(new[] { "Overview", "Sensors", "Devices", "Apps", "Startup", "Log" });
+            machineBar = new MachineBar { Dock = DockStyle.Top, Height = Theme.Px(MachineBar.BaseHeight), Visible = false };
+            machineBar.Picked += SelectMachine;
 
             Dash = new Dashboard { Location = Point.Empty };
             overviewPage = new DoubleBufferedPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.Back };
@@ -76,15 +78,15 @@ namespace BarkBarkTracker
             // after the layout pass the change may come from: inside it, the new heights would be undone
             Dash.ZoomChanged += delegate
             {
-                if (IsHandleCreated) BeginInvoke((MethodInvoker)delegate { header.Zoom = Dash.Zoom; tabs.Zoom = Dash.Zoom; if (MachinesDash != null) MachinesDash.Zoom = Dash.Zoom; });
-                else { header.Zoom = Dash.Zoom; tabs.Zoom = Dash.Zoom; if (MachinesDash != null) MachinesDash.Zoom = Dash.Zoom; }
+                if (IsHandleCreated) BeginInvoke((MethodInvoker)delegate { header.Zoom = Dash.Zoom; tabs.Zoom = Dash.Zoom; machineBar.Zoom = Dash.Zoom; FitMachines(); });
+                else { header.Zoom = Dash.Zoom; tabs.Zoom = Dash.Zoom; machineBar.Zoom = Dash.Zoom; }
             };
             LoadZoom();
             Dash.MouseWheel += OnOverviewWheel;
             overviewPage.MouseWheel += OnOverviewWheel;
 
             MachinesDash = new Dashboard { Location = Point.Empty };
-            machinesPage = new DoubleBufferedPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.Back };
+            machinesPage = new DoubleBufferedPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.Back, Visible = false };
             machinesPage.Controls.Add(MachinesDash);
             machinesPage.Resize += delegate { FitMachines(); };
             MachinesDash.MouseWheel += OnOverviewWheel;
@@ -103,9 +105,11 @@ namespace BarkBarkTracker
             StartupGrid = MakeGrid(new[] { "Name", "Status", "Publisher", "Command", "Where" }, new[] { 18, 8, 16, 40, 18 });
             StartupGrid.ShowCellToolTips = true;
 
-            pages = new Control[] { overviewPage, Wrap(SensorGrid), Wrap(DeviceGrid), Wrap(AppGrid), Wrap(StartupGrid), Wrap(LogGrid), machinesPage };
+            pages = new Control[] { overviewPage, Wrap(SensorGrid), Wrap(DeviceGrid), Wrap(AppGrid), Wrap(StartupGrid), Wrap(LogGrid) };
             foreach (Control p in pages) { p.Visible = false; Controls.Add(p); }
+            Controls.Add(machinesPage);
             Controls.Add(tabs);
+            Controls.Add(machineBar);
             Controls.Add(header);
             tabs.Changed += ShowPage;
             string tab = Settings.Get("tab");
@@ -115,6 +119,8 @@ namespace BarkBarkTracker
 
             BuildMenus();
             BuildOverview();
+            if (!TestMode) StartMachines();
+            if (!TestMode && ShareOn) SetShare(true, false);
 
             if (App.IsDebug && !TestMode) StartWatchingBuilds();
             deviceTimer.Interval = 5000;
@@ -182,6 +188,8 @@ namespace BarkBarkTracker
             if (processMonitor != null) processMonitor.Dispose();   // stops the network session
             if (activity != null) activity.Dispose();
             foreach (RemoteHost h in Remotes.Values) h.Stop();   // their ssh sessions
+            foreach (TrackerClient t in Trackers.Values) t.Stop();
+            if (share != null) share.Dispose();
             base.OnFormClosed(e);
         }
 
@@ -274,6 +282,7 @@ namespace BarkBarkTracker
 
         void ShowPage()
         {
+            if (SelectedMachine.Length > 0) return;
             for (int i = 0; i < pages.Length; i++) pages[i].Visible = i == tabs.Selected;
             pages[tabs.Selected].BringToFront();
             Settings.Set("tab", tabs.Items[tabs.Selected]);
@@ -281,7 +290,6 @@ namespace BarkBarkTracker
             if (tabs.Selected == 1) FillSensors();
             if (tabs.Selected == 3) FillApps();
             if (tabs.Selected == 4) FillStartup();
-            if (tabs.Selected == MachinesTab) { StartMachines(); FillMachines(); }
             DarkScrollBars(pages[tabs.Selected]);
         }
 
@@ -318,8 +326,8 @@ namespace BarkBarkTracker
             if (w <= 0 || h <= 0) return;
             if (overviewPage.VerticalScroll.Visible) w += SystemInformation.VerticalScrollBarWidth;   // it goes away once it fits
             // the header and tabs grow with the zoom as well: fit them all in the window
-            h += header.Height + tabs.Height;
-            float z = Dash.FitZoom(w, h, Theme.Scale * (Header.BaseHeight + TabBar.BaseHeight));
+            h += header.Height + tabs.Height + (machineBar.Visible ? machineBar.Height : 0);
+            float z = Dash.FitZoom(w, h, Theme.Scale * (Header.BaseHeight + TabBar.BaseHeight + (machineBar.Visible ? MachineBar.BaseHeight : 0)));
             if (force || z < Dash.Zoom - 0.001f || z > Dash.Zoom * 1.06f) Dash.Zoom = z;
         }
 
@@ -356,7 +364,7 @@ namespace BarkBarkTracker
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            if ((tabs.Selected == 0 || tabs.Selected == MachinesTab) && (keyData & Keys.Control) != 0)
+            if ((tabs.Selected == 0 || SelectedMachine.Length > 0) && (keyData & Keys.Control) != 0)
             {
                 Keys k = keyData & Keys.KeyCode;
                 if (k == Keys.Oemplus || k == Keys.Add) { ZoomStep(1); return true; }
@@ -1353,27 +1361,41 @@ namespace BarkBarkTracker
             while (LogGrid.Rows.Count > 2000) LogGrid.Rows.RemoveAt(LogGrid.Rows.Count - 1);
         }
 
-        // ---- Machines: the other computers on the Tailscale network ----
+        // ---- Machines: the other computers on the Tailscale network, picked with the buttons at the top ----
 
         internal Dashboard MachinesDash;
         internal Panel machinesPage;
+        internal MachineBar machineBar;
         internal readonly Dictionary<string, RemoteHost> Remotes = new Dictionary<string, RemoteHost>(StringComparer.OrdinalIgnoreCase);
+        internal readonly Dictionary<string, TrackerClient> Trackers = new Dictionary<string, TrackerClient>(StringComparer.OrdinalIgnoreCase);
         internal string TailnetProblem = "Looking for machines...";
+        internal string SelectedMachine = "";   // "": this PC
         bool machinesStarted, machinesDirty;
         readonly System.Windows.Forms.Timer machinesTimer = new System.Windows.Forms.Timer { Interval = 1000 };
         int peerCheck;
-        internal const int MachinesTab = 6;
 
         void FitMachines()
         {
-            if (MachinesDash == null) return;
-            MachinesDash.FitHeight = machinesPage.ClientSize.Height;
-            int w = machinesPage.ClientSize.Width;
-            if (w > 0 && MachinesDash.Width != w) MachinesDash.Width = w;
+            if (MachinesDash == null || !machinesPage.Visible) return;
+            int w = machinesPage.ClientSize.Width, h = machinesPage.ClientSize.Height;
+            if (w <= 0 || h <= 0) return;
+            MachinesDash.FitHeight = h;
+            if (ZoomFits)
+            {
+                if (machinesPage.VerticalScroll.Visible) w += SystemInformation.VerticalScrollBarWidth;
+                float z = Math.Min(Dash.Zoom, MachinesDash.FitZoom(w, h));   // the Overview's size, smaller only when it must
+                // only when it no longer fits or can grow 6%: the text shouldn't keep changing size
+                if (z < MachinesDash.Zoom - 0.001f || z > MachinesDash.Zoom * 1.06f || machineFitFor != SelectedMachine) MachinesDash.Zoom = z;
+                machineFitFor = SelectedMachine;
+            }
+            else MachinesDash.Zoom = Dash.Zoom;
+            w = machinesPage.ClientSize.Width;
+            if (MachinesDash.Width != w) MachinesDash.Width = w;
             if (machinesPage.ClientSize.Width != MachinesDash.Width && machinesPage.ClientSize.Width > 0) MachinesDash.Width = machinesPage.ClientSize.Width;
         }
+        string machineFitFor;
 
-        // Started the first time the page is shown; then runs until the tracker closes.
+        // From the start (not in tests): the buttons need to know which machines answer.
         internal void StartMachines()
         {
             if (machinesStarted) return;
@@ -1381,11 +1403,10 @@ namespace BarkBarkTracker
             machinesTimer.Tick += delegate
             {
                 if (++peerCheck % 60 == 0) RefreshPeers();
-                if (machinesDirty && tabs.Selected == MachinesTab) { machinesDirty = false; FillMachines(); }
+                if (machinesDirty) { machinesDirty = false; FillMachineBar(); if (SelectedMachine.Length > 0) FillMachines(); }
             };
             machinesTimer.Start();
             RefreshPeers();
-            FillMachines();
         }
 
         void RefreshPeers()
@@ -1398,75 +1419,199 @@ namespace BarkBarkTracker
             });
         }
 
+        // Linux machines are read over SSH; others ask the tracker running there.
         internal void SetPeers(List<Peer> peers)
         {
             if (peers == null)
             {
                 TailnetProblem = Tailnet.Exe() == null ? "Tailscale isn't installed." : "Tailscale isn't running or didn't answer.";
                 machinesDirty = true;
-                FillMachines();
+                FillMachineBar();
                 return;
             }
             TailnetProblem = peers.Count == 0 ? "No other machines on your tailnet." : "";
             foreach (Peer p in peers)
             {
+                bool linux = string.Equals(p.Os, "linux", StringComparison.OrdinalIgnoreCase);
+                Peer known = null;
                 RemoteHost h;
-                if (!Remotes.TryGetValue(p.Name, out h))
+                TrackerClient t;
+                if (linux)
                 {
-                    h = new RemoteHost(p);
-                    h.Updated += delegate { machinesDirty = true; };
-                    Remotes[p.Name] = h;
+                    if (!Remotes.TryGetValue(p.Name, out h)) { h = new RemoteHost(p); h.Updated += delegate { machinesDirty = true; }; Remotes[p.Name] = h; }
+                    known = h.Peer;
                 }
-                bool cameOnline = p.Online && !h.Peer.Online;
-                h.Peer.Online = p.Online;
-                h.Peer.Ip = p.Ip;
-                h.Peer.LastSeen = p.LastSeen;
-                if (h.Supported && p.Online && (cameOnline || !h.Running)) h.Start();
+                else
+                {
+                    if (!Trackers.TryGetValue(p.Name, out t)) { t = new TrackerClient(p); t.Updated += delegate { machinesDirty = true; }; Trackers[p.Name] = t; }
+                    known = t.Peer;
+                }
+                bool cameOnline = p.Online && !known.Online;
+                known.Online = p.Online;
+                known.Ip = p.Ip;
+                known.LastSeen = p.LastSeen;
+                if (p.Online)
+                {
+                    if (linux) { h = Remotes[p.Name]; if (cameOnline || !h.Running) h.Start(); }
+                    else if (!string.Equals(p.Os, "android", StringComparison.OrdinalIgnoreCase) && !string.Equals(p.Os, "ios", StringComparison.OrdinalIgnoreCase))
+                    { t = Trackers[p.Name]; if (cameOnline || !t.Running) t.Start(); }
+                }
             }
             machinesDirty = true;
-            FillMachines();
+            FillMachineBar();
+            if (SelectedMachine.Length > 0) FillMachines();
+        }
+
+        // The buttons: this PC, then the online machines A-Z, then the offline ones. The order stays put
+        // while data comes and goes; the dot says which can be read (green), not (yellow), offline (grey).
+        internal void FillMachineBar()
+        {
+            List<MachineBar.Item> items = new List<MachineBar.Item> { new MachineBar.Item { Name = "", Label = "This PC", Dot = Theme.Good } };
+            List<MachineBar.Item> withData = new List<MachineBar.Item>(), online = new List<MachineBar.Item>(), offline = new List<MachineBar.Item>();
+            foreach (RemoteHost h in Remotes.Values)
+            {
+                bool data;
+                lock (h) data = h.Last != null;
+                MachineBar.Item it = new MachineBar.Item { Name = h.Peer.Name, Label = h.Peer.Name, Dot = data ? Theme.Good : h.Peer.Online ? Theme.Warn : Theme.Dim, Dim = !h.Peer.Online };
+                (h.Peer.Online ? online : offline).Add(it);
+            }
+            foreach (TrackerClient t in Trackers.Values)
+            {
+                bool data;
+                lock (t) data = t.Cards != null && t.Status == "";
+                MachineBar.Item it = new MachineBar.Item { Name = t.Peer.Name, Label = t.Peer.Name, Dot = data ? Theme.Good : t.Peer.Online ? Theme.Warn : Theme.Dim, Dim = !t.Peer.Online };
+                (t.Peer.Online ? online : offline).Add(it);
+            }
+            Comparison<MachineBar.Item> byName = delegate(MachineBar.Item a, MachineBar.Item b) { return string.Compare(a.Label, b.Label, StringComparison.OrdinalIgnoreCase); };
+            withData.Sort(byName); online.Sort(byName); offline.Sort(byName);
+            items.AddRange(withData); items.AddRange(online); items.AddRange(offline);
+            machineBar.SetItems(items, SelectedMachine);
+            bool show = items.Count > 1;
+            if (machineBar.Visible != show) { machineBar.Visible = show; FitDashboard(); }
+        }
+
+        // Shows a machine ("" = this PC, with its tabs).
+        internal void SelectMachine(string name)
+        {
+            SelectedMachine = name ?? "";
+            FillMachineBar();
+            bool here = SelectedMachine.Length == 0;
+            tabs.Visible = here;
+            if (here)
+            {
+                machinesPage.Visible = false;
+                ShowPage();
+            }
+            else
+            {
+                foreach (Control p in pages) p.Visible = false;
+                machinesPage.Visible = true;
+                machinesPage.BringToFront();
+                FillMachines();
+                DarkScrollBars(machinesPage);
+            }
         }
 
         internal void FillMachines()
         {
-            if (MachinesDash == null) return;
+            if (MachinesDash == null || SelectedMachine.Length == 0) return;
             List<Card> cards = new List<Card>();
-            int group = 0;
-            List<RemoteHost> offline = new List<RemoteHost>(), other = new List<RemoteHost>();
-            foreach (RemoteHost h in Remotes.Values)
+            RemoteHost h;
+            TrackerClient t;
+            if (Remotes.TryGetValue(SelectedMachine, out h))
             {
-                if (!h.Peer.Online) { offline.Add(h); continue; }
-                bool hasData;
-                lock (h) hasData = h.Last != null;
-                if (!h.Supported || !hasData) { other.Add(h); continue; }
-                cards.AddRange(MachineCards(h, group++));
+                bool data;
+                lock (h) data = h.Last != null;
+                if (data && h.Peer.Online) cards.AddRange(MachineCards(h, 0));
+                else cards.Add(new Card { Key = "m.none", Title = h.Peer.Name, Subtitle = OsName(h.Peer.Os) + "  " + h.Peer.Ip, Accent = Theme.SubText,
+                                          Empty = !h.Peer.Online ? "Offline" + LastSeen(h.Peer) + "." : MachineHint(h) });
             }
-            if (other.Count > 0)
+            else if (Trackers.TryGetValue(SelectedMachine, out t))
             {
-                Card c = new Card { Key = "m.other", Title = "Not read", Subtitle = "online", Accent = Theme.SubText, Group = group++ };
-                bool sshHint = false;
-                foreach (RemoteHost h in other)
+                List<Card> remote;
+                lock (t) remote = t.Cards;
+                if (remote != null && t.Peer.Online) cards.AddRange(remote);
+                if (remote == null || t.Status.Length > 0 || !t.Peer.Online)
                 {
-                    c.Lines.Add(Line.Text(new Span(h.Peer.Name + "  ", T, true), new Span(OsName(h.Peer.Os) + "  " + h.Peer.Ip, D)));
-                    string why = !h.Supported ? "only Linux is read for now" : h.Status.StartsWith("no SSH", StringComparison.Ordinal) ? "no SSH: port 22 closed" :
-                                 h.Status.StartsWith("SSH is there", StringComparison.Ordinal) ? "SSH is open, but no key of yours gets in" : h.Status.Length > 0 ? h.Status : "connecting...";
-                    if (h.Status.StartsWith("no SSH", StringComparison.Ordinal)) sshHint = true;
-                    c.Lines.Add(Line.Text(new Span("  " + why, h.Supported ? Theme.Warn : S)));
+                    string why = !t.Peer.Online ? "Offline" + LastSeen(t.Peer) + "." :
+                                 t.Status == "no tracker sharing there" ? "No tracker shares this machine. Install BarkBark System Tracker there and turn on Options → Share over Tailscale." :
+                                 t.Status.Length > 0 ? t.Status : "Connecting...";
+                    if (remote == null) cards.Add(new Card { Key = "m.none", Title = t.Peer.Name, Subtitle = OsName(t.Peer.Os) + "  " + t.Peer.Ip, Accent = Theme.SubText, Empty = why });
+                    else cards.Insert(0, new Card { Key = "m.status", Title = t.Peer.Name, Subtitle = "last reading", Accent = Theme.Warn, Empty = why });
                 }
-                if (sshHint) c.Lines.Add(Line.Text(new Span("To read a Linux one: sudo tailscale set --ssh on it", S)));
-                cards.Add(c);
             }
-            if (offline.Count > 0)
-            {
-                Card c = new Card { Key = "m.offline", Title = "Offline", Accent = Theme.SubText, Group = group++ };
-                foreach (RemoteHost h in offline)
-                    c.Lines.Add(Line.Text(new Span(h.Peer.Name + "  ", S, true), new Span(OsName(h.Peer.Os) + LastSeen(h.Peer), D)));
-                cards.Add(c);
-            }
-            if (cards.Count == 0)
-                cards.Add(new Card { Key = "m.none", Title = "Machines", Subtitle = "Tailscale network", Empty = TailnetProblem.Length > 0 ? TailnetProblem : "No other machines on your tailnet.", Accent = Theme.SubText });
+            else cards.Add(new Card { Key = "m.none", Title = SelectedMachine, Empty = TailnetProblem.Length > 0 ? TailnetProblem : "Not on your tailnet any more.", Accent = Theme.SubText });
             MachinesDash.SetCards(cards);
             FitMachines();
+        }
+
+        // ---- sharing this PC's Overview over Tailscale ----
+
+        internal ToolStripMenuItem ShareItem;
+        ShareServer share;
+        internal bool ShareOn { get { return Settings.Get("share") == "on"; } }
+
+        // This PC's Overview as JSON (asked from the share server's threads).
+        internal string OverviewJson()
+        {
+            string json = null;
+            using (System.Threading.ManualResetEvent done = new System.Threading.ManualResetEvent(false))
+            {
+                Post(delegate
+                {
+                    try { json = CardJson.Write(Environment.MachineName.ToLowerInvariant(), Dash.Cards); }
+                    catch (Exception ex) { Log.Write(ex); }
+                    done.Set();
+                });
+                done.WaitOne(3000);
+            }
+            return json ?? "{\"cards\":[]}";
+        }
+
+        // Starts or stops sharing; the firewall rule needs admin. Runs the slow parts off the UI thread.
+        internal void SetShare(bool on, bool fromMenu)
+        {
+            if (on && !admin)
+            {
+                if (fromMenu) Tell("Sharing over Tailscale needs the tracker to run as administrator.");
+                ShowShare();
+                return;
+            }
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                string problem = null;
+                ShareServer started = null;
+                try
+                {
+                    if (on)
+                    {
+                        System.Net.IPAddress ip = ShareServer.TailscaleAddress();
+                        if (ip == null) problem = "Tailscale isn't running, so there is nothing to share on.";
+                        else
+                        {
+                            problem = ShareServer.AllowInFirewall(true);
+                            if (problem == null) started = new ShareServer(ip, ShareServer.Port, OverviewJson, true);
+                        }
+                    }
+                    else ShareServer.AllowInFirewall(false);
+                }
+                catch (Exception ex) { problem = ex.Message; Log.Write(ex); }
+                Post(delegate
+                {
+                    if (share != null) { share.Dispose(); share = null; }
+                    share = started;
+                    if (fromMenu) Settings.Set("share", on && problem == null ? "on" : "off");
+                    if (problem != null && fromMenu) Tell("Could not share over Tailscale:\n" + problem);
+                    ShowShare();
+                });
+            });
+        }
+
+        void ShowShare()
+        {
+            if (ShareItem == null) return;
+            ShareItem.Checked = share != null;
+            ShareItem.Text = share != null ? "Share over Tailscale (on)" : "Share over Tailscale";
         }
 
         static string OsName(string os)
@@ -1526,7 +1671,7 @@ namespace BarkBarkTracker
                     sys.Meters.Add(new Meter("video memory", g.MemUsedMb / g.MemTotalMb, Fmt.Mb(g.MemUsedMb) + " / " + Fmt.Mb(g.MemTotalMb), Theme.Gpu));
             }
 
-            Card disks = new Card { Key = "m." + h.Peer.Name + ".disks", Title = "Disks", Subtitle = h.Peer.Name, Accent = Theme.Disk, Group = group, BigNote = "r+w" };
+            Card disks = new Card { Key = "m." + h.Peer.Name + ".disks", Title = "Disks", Subtitle = h.Peer.Name, Accent = Theme.Disk, Group = group + 1, BigNote = "r+w" };
             double total = 0;
             foreach (RemoteDisk d in s.Disks)
             {
@@ -1546,7 +1691,7 @@ namespace BarkBarkTracker
             disks.Empty = "No disks.";
             cards.Add(disks);
 
-            Card net = new Card { Key = "m." + h.Peer.Name + ".net", Title = "Network", Subtitle = h.Peer.Name, Accent = Theme.Net, Group = group, Graph = h.Down, Graph2 = h.Up, GraphScale = 0, GraphColor = Theme.Read, BigNote = "↓" };
+            Card net = new Card { Key = "m." + h.Peer.Name + ".net", Title = "Network", Subtitle = h.Peer.Name, Accent = Theme.Net, Group = group + 2, Graph = h.Down, Graph2 = h.Up, GraphScale = 0, GraphColor = Theme.Read, BigNote = "↓" };
             double down = 0;
             int shown = 0;
             foreach (RemoteNet n in s.Nets)
@@ -1707,6 +1852,9 @@ namespace BarkBarkTracker
             ZoomFitItem = new ToolStripMenuItem("Fit overview to window", null, delegate { SetZoom(null); }) { Checked = ZoomFits, ForeColor = Theme.Text };
             ZoomFitItem.ToolTipText = "Ctrl + mouse wheel or Ctrl +/- to zoom. Ctrl+0 fits again.";
             optionsMenu.Items.Add(ZoomFitItem);
+            ShareItem = new ToolStripMenuItem("Share over Tailscale", null, delegate { SetShare(share == null, true); }) { ForeColor = Theme.Text };
+            ShareItem.ToolTipText = "Lets your own devices on Tailscale see this PC's Overview.";
+            optionsMenu.Items.Add(ShareItem);
             Alerts.Load();
             BuildAppMenu();
             BuildStartupMenu();
@@ -2059,6 +2207,80 @@ namespace BarkBarkTracker
         {
             int h = HitTest(e.Location);
             if (h >= 0) Selected = h;
+        }
+    }
+
+    // The machine buttons under the header: this PC, then the others on Tailscale.
+    public sealed class MachineBar : Control
+    {
+        public sealed class Item { public string Name = "", Label = ""; public Color Dot; public bool Dim; }
+        public event Action<string> Picked;
+        List<Item> items = new List<Item>();
+        string selected = "";
+        int hot = -1;
+        Font font = Theme.Ui(9.5f, FontStyle.Bold);
+        float zoom = 1f;
+        readonly List<Rectangle> boxes = new List<Rectangle>();
+        public const int BaseHeight = 34;
+        int Z(float v) { return (int)Math.Round(v * Theme.Scale * zoom); }
+
+        public MachineBar()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = Theme.Bar;
+        }
+
+        public IList<Item> Items { get { return items; } }
+
+        public float Zoom
+        {
+            get { return zoom; }
+            set { zoom = value; font.Dispose(); font = Theme.Ui(9.5f * zoom, FontStyle.Bold); Height = Z(BaseHeight); Invalidate(); }
+        }
+
+        public string Selected { get { return selected; } set { selected = value ?? ""; Invalidate(); } }
+
+        public void SetItems(List<Item> list, string sel) { items = list; selected = sel ?? ""; Invalidate(); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(BackColor);
+            boxes.Clear();
+            int x = Z(10), dot = Z(7);
+            for (int i = 0; i < items.Count; i++)
+            {
+                Item it = items[i];
+                Size s = TextRenderer.MeasureText(g, it.Label, font);
+                Rectangle r = new Rectangle(x, Z(4), s.Width + dot + Z(26), Height - Z(8));
+                boxes.Add(r);
+                bool sel = it.Name == selected;
+                if (sel || i == hot) using (SolidBrush b = new SolidBrush(sel ? Theme.Card : Theme.CardHover)) g.FillRectangle(b, r);
+                if (sel) using (Pen p = new Pen(Theme.Cpu)) g.DrawRectangle(p, r.X, r.Y, r.Width - 1, r.Height - 1);
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                using (SolidBrush b = new SolidBrush(it.Dot)) g.FillEllipse(b, r.X + Z(10), r.Y + (r.Height - dot) / 2, dot, dot);
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
+                Rectangle tr = new Rectangle(r.X + Z(10) + dot + Z(6), r.Y, s.Width + Z(4), r.Height);
+                TextRenderer.DrawText(g, it.Label, font, tr, sel ? Theme.Text : it.Dim ? Theme.Dim : Theme.SubText, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                x = r.Right + Z(6);
+            }
+            using (Pen p = new Pen(Theme.Line)) g.DrawLine(p, 0, Height - 1, Width, Height - 1);
+        }
+
+        int HitTest(Point p) { for (int i = 0; i < boxes.Count; i++) if (boxes[i].Contains(p)) return i; return -1; }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int h = HitTest(e.Location);
+            if (h != hot) { hot = h; Cursor = h >= 0 ? Cursors.Hand : Cursors.Default; Invalidate(); }
+        }
+
+        protected override void OnMouseLeave(EventArgs e) { hot = -1; Invalidate(); }
+
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            int h = HitTest(e.Location);
+            if (h >= 0 && Picked != null) Picked(items[h].Name);
         }
     }
 
