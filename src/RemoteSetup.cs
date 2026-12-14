@@ -71,10 +71,18 @@ namespace BarkBarkTracker
         {
             string f = Path.Combine(ConfigDir, @"peers\" + id + ".toml");
             if (!File.Exists(f)) return false;
-            foreach (string line in File.ReadAllLines(f))
+            // password = [1, 2, 3] or, as RustDesk writes it, one number per line until "]"
+            string[] lines = File.ReadAllLines(f);
+            for (int i = 0; i < lines.Length; i++)
             {
-                string v = Value(line, "password");
-                if (v != null && v.StartsWith("[", StringComparison.Ordinal) && v.Trim('[', ']', ' ').Length > 0) return true;
+                string v = Value(lines[i], "password");
+                if (v == null || !v.StartsWith("[", StringComparison.Ordinal)) continue;
+                StringBuilder all = new StringBuilder(v);
+                for (int j = i + 1; j < lines.Length && all.ToString().IndexOf(']') < 0; j++) all.Append(lines[j]);
+                string inside = all.ToString();
+                int close = inside.IndexOf(']');
+                inside = inside.Substring(1, (close < 0 ? inside.Length : close) - 1);
+                return inside.Trim(' ', ',', '\t').Length > 0;
             }
             return false;
         }

@@ -1,4 +1,4 @@
-﻿// The tracker's window with the real sensors and the real device list, run hidden: QuietWindows
+// The tracker's window with the real sensors and the real device list, run hidden: QuietWindows
 // keeps every window transparent, off-screen and unable to take the focus. Settings and the log
 // go to tests\out\data. Results: tests\out\results.txt; pictures of each page: tests\out\*.png.
 //
@@ -1067,7 +1067,7 @@ static class TrackerTests
         try
         {
             Check("setup", "finds a machine's RustDesk ID by its name", RustDesk.IdFor("work-pc") == "111222333" && RustDesk.IdFor("nope") == null, RustDesk.IdFor("work-pc") ?? "null");
-            Check("setup", "knows whether RustDesk remembers the password", !RustDesk.RemembersPassword("111222333") && RustDesk.RemembersPassword("777"), "");
+            Check("setup", "knows whether RustDesk remembers the password", !RustDesk.RemembersPassword("111222333") && RustDesk.RemembersPassword("777") && RustDesk.RemembersPassword("444555666"), "");
         }
         finally { RustDesk.ConfigDir = was; Directory.Delete(dir, true); }   // made by this test
 
