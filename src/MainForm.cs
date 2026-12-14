@@ -1471,24 +1471,28 @@ namespace BarkBarkTracker
         internal void FillMachineBar()
         {
             List<MachineBar.Item> items = new List<MachineBar.Item> { new MachineBar.Item { Name = "", Label = "This PC", Dot = Theme.Good } };
-            List<MachineBar.Item> withData = new List<MachineBar.Item>(), online = new List<MachineBar.Item>(), offline = new List<MachineBar.Item>();
+            // devices first, then containers; each online A-Z, then offline
+            List<MachineBar.Item> online = new List<MachineBar.Item>(), offline = new List<MachineBar.Item>(),
+                                  cOnline = new List<MachineBar.Item>(), cOffline = new List<MachineBar.Item>();
+            Action<Peer, bool> add = delegate(Peer p, bool data)
+            {
+                MachineBar.Item it = new MachineBar.Item { Name = p.Name, Label = p.Name, Dot = data ? Theme.Good : p.Online ? Theme.Warn : Theme.Dim, Dim = !p.Online, Container = p.Container };
+                (p.Container ? (p.Online ? cOnline : cOffline) : (p.Online ? online : offline)).Add(it);
+            };
             foreach (RemoteHost h in Remotes.Values)
             {
                 bool data;
                 lock (h) data = h.Last != null;
-                MachineBar.Item it = new MachineBar.Item { Name = h.Peer.Name, Label = h.Peer.Name, Dot = data ? Theme.Good : h.Peer.Online ? Theme.Warn : Theme.Dim, Dim = !h.Peer.Online };
-                (h.Peer.Online ? online : offline).Add(it);
+                add(h.Peer, data);
             }
             foreach (TrackerClient t in Trackers.Values)
             {
                 bool data;
                 lock (t) data = t.Cards != null && t.Status == "";
-                MachineBar.Item it = new MachineBar.Item { Name = t.Peer.Name, Label = t.Peer.Name, Dot = data ? Theme.Good : t.Peer.Online ? Theme.Warn : Theme.Dim, Dim = !t.Peer.Online };
-                (t.Peer.Online ? online : offline).Add(it);
+                add(t.Peer, data);
             }
             Comparison<MachineBar.Item> byName = delegate(MachineBar.Item a, MachineBar.Item b) { return string.Compare(a.Label, b.Label, StringComparison.OrdinalIgnoreCase); };
-            withData.Sort(byName); online.Sort(byName); offline.Sort(byName);
-            items.AddRange(withData); items.AddRange(online); items.AddRange(offline);
+            foreach (List<MachineBar.Item> l in new[] { online, offline, cOnline, cOffline }) { l.Sort(byName); items.AddRange(l); }
             machineBar.SetItems(items, SelectedMachine);
             bool show = items.Count > 1;
             if (machineBar.Visible != show) { machineBar.Visible = show; header.Invalidate(); }
@@ -1646,8 +1650,8 @@ namespace BarkBarkTracker
             lock (h) s = h.Last;
             Card sys = new Card { Key = "m." + h.Peer.Name, Title = h.Peer.Name, Accent = Theme.Cpu, Group = group, Graph = h.Cpu, BigNote = "load" };
             cards.Add(sys);
-            if (s == null) { sys.Subtitle = h.Peer.Ip; sys.Graph = null; sys.Empty = MachineHint(h); return cards; }
-            string what = h.Model.Length > 0 ? h.Model : h.System_;
+            if (s == null) { sys.Subtitle = (h.Peer.Container ? ContainerNote(h.Peer) + "  " : "") + h.Peer.Ip; sys.Graph = null; sys.Empty = MachineHint(h); return cards; }
+            string what = h.Peer.Container ? ContainerNote(h.Peer) : h.Model.Length > 0 ? h.Model : h.System_;
             sys.Subtitle = (what.Length > 0 ? what + " · " : "") + s.Cores + " cores · up " + Fmt.Span(TimeSpan.FromSeconds(s.UptimeS));
             sys.Big = s.CpuPct.ToString("0.0", CultureInfo.InvariantCulture) + "%";
             if (h.Status.Length > 0) sys.Lines.Add(Line.Text(new Span(h.Status, Theme.Warn)));
@@ -1724,6 +1728,11 @@ namespace BarkBarkTracker
             net.Empty = "No network adapters.";
             cards.Add(net);
             return cards;
+        }
+
+        internal static string ContainerNote(Peer p)
+        {
+            return "container" + (p.HostedOn.Length > 0 ? " on " + p.HostedOn : "");
         }
 
         // A Raspberry Pi's get_throttled bits: now (low 4) and since boot (16-19).
@@ -2252,7 +2261,7 @@ namespace BarkBarkTracker
     // The machine buttons under the header: this PC, then the others on Tailscale.
     public sealed class MachineBar : Control
     {
-        public sealed class Item { public string Name = "", Label = ""; public Color Dot; public bool Dim; }
+        public sealed class Item { public string Name = "", Label = ""; public Color Dot; public bool Dim, Container; }
         public event Action<string> Picked;
         List<Item> items = new List<Item>();
         string selected = "";
@@ -2282,28 +2291,64 @@ namespace BarkBarkTracker
 
         public void SetItems(List<Item> list, string sel) { items = list; selected = sel ?? ""; Invalidate(); }
 
+        readonly List<int> boxItem = new List<int>();   // which item each box is; -1: the "+N" button
+        readonly List<int> hidden = new List<int>();
+
+        // its width; startsContainers: the divider and "containers" go before it
+        int ItemWidth(Graphics g, int i, bool startsContainers)
+        {
+            int w = TextRenderer.MeasureText(g, items[i].Label, font).Width + Z(7) + Z(26) + Z(6);
+            if (startsContainers) w += Z(14) + TextRenderer.MeasureText(g, "containers", font).Width + Z(6);
+            return w;
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
             g.Clear(BackColor);
-            boxes.Clear();
-            int x = Z(10), dot = Z(7);
+            boxes.Clear(); boxItem.Clear(); hidden.Clear();
+            int dot = Z(7);
+            // which fit: in order, the selected one always; the rest behind "+N"
+            int total = Z(10);
+            for (int i = 0; i < items.Count; i++) total += ItemWidth(g, i, items[i].Container && (i == 0 || !items[i - 1].Container));
+            bool[] show = new bool[items.Count];
+            if (total <= Width) for (int i = 0; i < items.Count; i++) show[i] = true;
+            else
+            {
+                int room = Width - Z(10) - TextRenderer.MeasureText(g, "+" + items.Count, font).Width - Z(24);
+                int sel = items.FindIndex(delegate(Item it) { return it.Name == selected; });
+                if (sel >= 0) { show[sel] = true; room -= ItemWidth(g, sel, items[sel].Container); }
+                bool full = false, prev = false;
+                for (int i = 0; i < items.Count; i++)
+                {
+                    if (i == sel) { prev = items[i].Container; continue; }
+                    int w = ItemWidth(g, i, items[i].Container && !prev);
+                    if (!full && w <= room) { show[i] = true; room -= w; prev = items[i].Container; }
+                    else { full = true; hidden.Add(i); }
+                }
+            }
+            int x = Z(10);
+            bool prevContainer = false;
             for (int i = 0; i < items.Count; i++)
             {
+                if (!show[i]) continue;
                 Item it = items[i];
+                bool startsContainers = it.Container && !prevContainer;
+                prevContainer = it.Container;
+                if (startsContainers)
+                {
+                    // the containers start here: a divider and a label
+                    using (Pen p = new Pen(Theme.Line)) g.DrawLine(p, x + Z(4), Z(8), x + Z(4), Height - Z(8));
+                    x += Z(14);
+                    Size ls = TextRenderer.MeasureText(g, "containers", font);
+                    TextRenderer.DrawText(g, "containers", font, new Rectangle(x, 0, ls.Width, Height), Theme.Dim, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                    x += ls.Width + Z(6);
+                }
                 Size s = TextRenderer.MeasureText(g, it.Label, font);
                 Rectangle r = new Rectangle(x, Z(4), s.Width + dot + Z(26), Height - Z(8));
-                // no room for the rest: say how many are left out (the selected one always shows)
-                string more = "+" + (items.Count - i);
-                int moreW = i < items.Count - 1 ? TextRenderer.MeasureText(g, more, font).Width + Z(8) : 0;
-                if (r.Right + moreW > Width && it.Name != selected)
-                {
-                    TextRenderer.DrawText(g, more, font, new Rectangle(x, r.Y, Width - x, r.Height), Theme.Dim, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-                    break;
-                }
-                boxes.Add(r);
+                boxes.Add(r); boxItem.Add(i);
                 bool sel = it.Name == selected;
-                if (sel || i == hot) using (SolidBrush b = new SolidBrush(sel ? Theme.Card : Theme.CardHover)) g.FillRectangle(b, r);
+                if (sel || boxes.Count - 1 == hot) using (SolidBrush b = new SolidBrush(sel ? Theme.Card : Theme.CardHover)) g.FillRectangle(b, r);
                 if (sel) using (Pen p = new Pen(Theme.Cpu)) g.DrawRectangle(p, r.X, r.Y, r.Width - 1, r.Height - 1);
                 g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
                 using (SolidBrush b = new SolidBrush(it.Dot)) g.FillEllipse(b, r.X + Z(10), r.Y + (r.Height - dot) / 2, dot, dot);
@@ -2312,8 +2357,21 @@ namespace BarkBarkTracker
                 TextRenderer.DrawText(g, it.Label, font, tr, sel ? Theme.Text : it.Dim ? Theme.Dim : Theme.SubText, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                 x = r.Right + Z(6);
             }
+            if (hidden.Count > 0)
+            {
+                string more = "+" + hidden.Count;
+                Size ms = TextRenderer.MeasureText(g, more, font);
+                Rectangle r = new Rectangle(x, Z(4), ms.Width + Z(16), Height - Z(8));
+                boxes.Add(r); boxItem.Add(-1);
+                if (boxes.Count - 1 == hot) using (SolidBrush b = new SolidBrush(Theme.CardHover)) g.FillRectangle(b, r);
+                TextRenderer.DrawText(g, more, font, r, Theme.SubText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            }
             if (Underline) using (Pen p = new Pen(Theme.Line)) g.DrawLine(p, 0, Height - 1, Width, Height - 1);
         }
+
+        // for tests: the names shown as buttons, and how many are behind "+N"
+        public List<string> ShownForTests { get { List<string> r = new List<string>(); foreach (int i in boxItem) if (i >= 0) r.Add(items[i].Name); return r; } }
+        public int HiddenForTests { get { return hidden.Count; } }
 
         int HitTest(Point p) { for (int i = 0; i < boxes.Count; i++) if (boxes[i].Contains(p)) return i; return -1; }
 
@@ -2328,7 +2386,17 @@ namespace BarkBarkTracker
         protected override void OnMouseClick(MouseEventArgs e)
         {
             int h = HitTest(e.Location);
-            if (h >= 0 && Picked != null) Picked(items[h].Name);
+            if (h < 0 || Picked == null) return;
+            if (boxItem[h] >= 0) { Picked(items[boxItem[h]].Name); return; }
+            // "+N": the ones that didn't fit, as a menu
+            ContextMenuStrip m = new ContextMenuStrip { ShowImageMargin = false, BackColor = Theme.Card, ForeColor = Theme.Text, Font = font };
+            foreach (int i in hidden)
+            {
+                string name = items[i].Name;
+                m.Items.Add(new ToolStripMenuItem((items[i].Container ? "container  " : "") + items[i].Label, null, delegate { Picked(name); }) { ForeColor = items[i].Dim ? Theme.Dim : Theme.Text });
+            }
+            m.Closed += delegate { BeginInvoke((MethodInvoker)delegate { m.Dispose(); }); };
+            m.Show(this, new Point(boxes[h].X, boxes[h].Bottom));
         }
     }
 

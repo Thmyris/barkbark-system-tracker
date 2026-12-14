@@ -940,11 +940,15 @@ static class TrackerTests
         Check("machines", "a Pi's power state reads plainly", MainForm.PiPower(0, out pc) == "ok" && MainForm.PiPower(0x50005, out pc) == "under-voltage" &&
               MainForm.PiPower(0x50000, out pc) == "low voltage earlier" && MainForm.PiPower(0x20000, out pc) == "throttled earlier", "");
 
-        string json = "{\"Self\":{\"HostName\":\"me\"},\"Peer\":{\"k1\":{\"HostName\":\"Box One\",\"DNSName\":\"box-one.tail1234.ts.net.\",\"OS\":\"linux\",\"Online\":true,\"TailscaleIPs\":[\"100.1.2.3\",\"fd7a::1\"]}," +
+        string json = "{\"Self\":{\"HostName\":\"me\"},\"Peer\":{\"k1\":{\"HostName\":\"Box One\",\"DNSName\":\"box-one.tail1234.ts.net.\",\"OS\":\"linux\",\"Online\":true,\"TailscaleIPs\":[\"100.1.2.3\",\"fd7a::1\"],\"CurAddr\":\"192.168.1.9:41641\"}," +
+                      "\"k3\":{\"HostName\":\"komodo\",\"DNSName\":\"komodo.tail1234.ts.net.\",\"OS\":\"linux\",\"Online\":true,\"TailscaleIPs\":[\"100.1.2.5\"],\"Tags\":[\"tag:admin\"],\"CurAddr\":\"192.168.1.9:54184\"}," +
                       "\"k2\":{\"HostName\":\"Phone\",\"DNSName\":\"phone.tail1234.ts.net.\",\"OS\":\"android\",\"Online\":false,\"TailscaleIPs\":[\"100.1.2.4\"],\"LastSeen\":\"2026-12-13T10:00:00Z\"}}}";
         List<Peer> peers = Tailnet.Parse(json);
-        Check("machines", "the tailnet's machines are read from tailscale status", peers.Count == 2 && peers[0].Name == "box-one" && peers[0].Ip == "100.1.2.3" && peers[0].Online && peers[0].Os == "linux" && !peers[1].Online,
+        Check("machines", "the tailnet's machines are read from tailscale status", peers.Count == 3 && peers[0].Name == "box-one" && peers[0].Ip == "100.1.2.3" && peers[0].Online && peers[0].Os == "linux" && !peers[2].Online,
               peers.Count + " peers");
+        Peer komodo = peers.Find(delegate(Peer x) { return x.Name == "komodo"; });
+        Check("machines", "tagged nodes are containers, on the PC with the same address", komodo != null && komodo.Container && komodo.HostedOn == "box-one" && !peers[0].Container,
+              komodo == null ? "none" : komodo.Container + " on " + komodo.HostedOn);
 
         // the real tailnet
         List<Peer> real = Tailnet.Peers();
@@ -979,6 +983,9 @@ static class TrackerTests
         if (readable.Count > 0) Ui(delegate { form.SelectMachine(readable[0]); });
         Thread.Sleep(300);
         Ui(delegate { Picture("machines"); });
+        if (readable.Count > 0)
+            Check("machines", "the picked machine always shows in the header, the rest behind +N", Ui(delegate { return form.machineBar.ShownForTests.Contains(readable[0]); }),
+                  Ui(delegate { return string.Join(" ", form.machineBar.ShownForTests.ToArray()) + " +" + form.machineBar.HiddenForTests; }));
         string bar = Ui(delegate { string r = ""; foreach (MachineBar.Item it in form.machineBar.Items) r += it.Label + " "; return r; });
         Check("machines", "the machines are buttons at the top, this PC first", Ui(delegate { return form.machineBar.Visible && form.machineBar.Items.Count == real.Count + 1 && form.machineBar.Items[0].Name == ""; }), bar);
         Check("machines", "real Linux machines are read over SSH", readable.Count > 0, statuses + " in " + sw.ElapsedMilliseconds + " ms");

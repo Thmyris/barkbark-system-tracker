@@ -6,6 +6,11 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.23)
 
+- **Containers apart from devices:** Tailscale-tagged machines (like Docker containers) sit in
+  their own "containers" group in the header, and their cards say which PC they run on.
+- **The header never hides the machine you picked:** buttons that don't fit go behind "+N",
+  which you can click for the rest.
+
 - **More on Raspberry Pis and other Linux machines:** the board's name, the CPU clock, and on a
   Pi its power state (under-voltage or throttling, now or earlier) and its VideoCore GPU's clock
   and memory.

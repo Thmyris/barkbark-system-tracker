@@ -20,6 +20,11 @@ namespace BarkBarkTracker
         public string Name = "", Host = "", Ip = "", Os = "";
         public bool Online;
         public string LastSeen = "";
+        // Tagged nodes aren't anyone's device: services, here Docker containers with Tailscale in them.
+        public string[] Tags = new string[0];
+        public string Addr = "";       // the address it is reached at directly (LAN or public), when known
+        public string HostedOn = "";   // the device with that same address: the PC it runs on
+        public bool Container { get { return Tags.Length > 0; } }
     }
 
     public static class Tailnet
@@ -65,10 +70,28 @@ namespace BarkBarkTracker
                 object ips;
                 if (p.TryGetValue("TailscaleIPs", out ips) && ips is object[] && ((object[])ips).Length > 0) peer.Ip = ((object[])ips)[0] as string ?? "";
                 peer.LastSeen = Str(p, "LastSeen");
+                object tags;
+                if (p.TryGetValue("Tags", out tags) && tags is object[])
+                    peer.Tags = Array.ConvertAll((object[])tags, delegate(object t) { return t as string ?? ""; });
+                peer.Addr = HostOf(Str(p, "CurAddr"));
                 if (peer.Ip.Length > 0) list.Add(peer);
             }
+            // a container is reached at the same address as the PC it runs on
+            foreach (Peer c in list)
+                if (c.Container && c.Addr.Length > 0)
+                    foreach (Peer d in list)
+                        if (!d.Container && d.Addr == c.Addr) { c.HostedOn = d.Name; break; }
             list.Sort(delegate(Peer a, Peer b) { return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase); });
             return list;
+        }
+
+        // "192.168.1.69:41641" or "[fe80::1]:41641" -> the address alone
+        internal static string HostOf(string endpoint)
+        {
+            if (endpoint.Length == 0) return "";
+            if (endpoint.StartsWith("[", StringComparison.Ordinal)) { int e = endpoint.IndexOf(']'); return e > 0 ? endpoint.Substring(1, e - 1) : endpoint; }
+            int c = endpoint.LastIndexOf(':');
+            return c > 0 && endpoint.IndexOf(':') == c ? endpoint.Substring(0, c) : endpoint;
         }
 
         static string Str(Dictionary<string, object> d, string k) { object v; return d.TryGetValue(k, out v) && v is string ? (string)v : ""; }
