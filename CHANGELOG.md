@@ -4,7 +4,9 @@ What changed in each release. Newest first. "Unreleased" is everything
 since the last release; it becomes the next version's notes (which the
 app's update box shows as "What's new").
 
-## Unreleased (since v0.22)
+## Unreleased (since v0.23)
+
+## v0.23 (2026-12-14)
 
 - **Point at a graph to see its details:** the value at that moment and how long ago; on the
   disk and network strips, what was read and written in that 100 ms; on the per-core bars,
