@@ -1085,7 +1085,7 @@ static class TrackerTests
         using (SetupServer server = new SetupServer(System.Net.IPAddress.Loopback, 0, null, zip))
         {
             string err;
-            Check("setup", "the Run-box command is short enough", server.Command.Length < 200 && server.Command.StartsWith("powershell"), server.Command.Length + ": " + server.Command);
+            Check("setup", "the typed command is short", server.Command.Length < 200 && server.Command.StartsWith("powershell"), server.Command.Length + ": " + server.Command);
             string script = TrackerClient.Fetch(server.Base + "/s", out err);
             Check("setup", "serves the script under its token", script != null && script.Contains(server.Base) && script.Contains("/share-setup") && server.GotScript, err);
             string bad = TrackerClient.Fetch(server.Base.Replace(server.Token, "wrongtoken12") + "/s", out err);

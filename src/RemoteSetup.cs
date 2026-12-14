@@ -4,8 +4,8 @@
 // login has no admin rights there over the network, but a RustDesk session can type and can answer
 // the UAC prompt. So: a one-time file server here (this PC's Tailscale address, that PC only, a
 // random token), a RustDesk session to that PC, and keystrokes into it:
-//   Win+R, paste "powershell -w h -c iex (iwr http://<here>/<token>/s).Content", Ctrl+Shift+Enter
-//   (run as administrator), then Yes on the UAC prompt.
+//   in RustDesk's admin terminal (--terminal-admin): "powershell -w h -c iex (iwr http://<here>/<token>/s).Content"
+//   typed as text (injected keys never reach a remote desktop's Win+R; the terminal needs no UAC).
 // The script it fetches downloads this tracker's own files, unpacks them where the installer puts
 // them, and starts the tracker with /share-setup: share over Tailscale and Start with Windows on.
 // Whether a step got through is known from the server: the script, the zip and "done" are fetched.
@@ -122,17 +122,37 @@ namespace BarkBarkTracker
             {
                 return
                     "$u = '" + Base + "'\r\n" +
-                    "$d = Join-Path $env:LOCALAPPDATA 'Programs\\BarkBark System Tracker'\r\n" +
-                    "$z = Join-Path $env:TEMP 'bbst-setup.zip'\r\n" +
                     "try {\r\n" +
                     "  $ErrorActionPreference = 'Stop'\r\n" +
+                    "  $me = [Security.Principal.WindowsIdentity]::GetCurrent()\r\n" +
+                    "  if (-not ([Security.Principal.WindowsPrincipal]$me).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'the terminal is not running as administrator' }\r\n" +
+                    "  $user = $null\r\n" +
+                    "  if ($me.IsSystem) {\r\n" +
+                    "    # as SYSTEM: install for the signed-in user, in their own folder\r\n" +
+                    "    $user = (Get-CimInstance Win32_ComputerSystem).UserName\r\n" +
+                    "    if (-not $user) { throw 'nobody is signed in there' }\r\n" +
+                    "    $sid = (New-Object Security.Principal.NTAccount $user).Translate([Security.Principal.SecurityIdentifier]).Value\r\n" +
+                    "    $home2 = (Get-CimInstance Win32_UserProfile -Filter \"SID='$sid'\").LocalPath\r\n" +
+                    "    $d = Join-Path $home2 'AppData\\Local\\Programs\\BarkBark System Tracker'\r\n" +
+                    "  } else { $d = Join-Path $env:LOCALAPPDATA 'Programs\\BarkBark System Tracker' }\r\n" +
+                    "  $z = Join-Path $env:TEMP 'bbst-setup.zip'\r\n" +
                     "  iwr \"$u/zip\" -UseBasicParsing -OutFile $z\r\n" +
                     "  Get-Process BBSystemTracker -ErrorAction SilentlyContinue | Stop-Process -Force\r\n" +
                     "  Start-Sleep -Milliseconds 800\r\n" +
                     "  New-Item -ItemType Directory -Force $d | Out-Null\r\n" +
                     "  Expand-Archive $z $d -Force\r\n" +
                     "  Remove-Item $z\r\n" +
-                    "  Start-Process (Join-Path $d 'BBSystemTracker.exe') '/share-setup'\r\n" +
+                    "  $exe = Join-Path $d 'BBSystemTracker.exe'\r\n" +
+                    "  if ($user) {\r\n" +
+                    "    # start it on the user's desktop, as administrator: a one-off task\r\n" +
+                    "    $t = 'BarkBark System Tracker (setup)'\r\n" +
+                    "    $a = New-ScheduledTaskAction -Execute $exe -Argument '/share-setup'\r\n" +
+                    "    $p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest\r\n" +
+                    "    Register-ScheduledTask -TaskName $t -Action $a -Principal $p -Force | Out-Null\r\n" +
+                    "    Start-ScheduledTask -TaskName $t\r\n" +
+                    "    Start-Sleep 3\r\n" +
+                    "    Unregister-ScheduledTask -TaskName $t -Confirm:$false\r\n" +
+                    "  } else { Start-Process $exe '/share-setup' }\r\n" +
                     "  iwr \"$u/done\" -UseBasicParsing | Out-Null\r\n" +
                     "} catch {\r\n" +
                     "  iwr (\"$u/fail?\" + [uri]::EscapeDataString($_.Exception.Message)) -UseBasicParsing | Out-Null\r\n" +
@@ -237,7 +257,7 @@ namespace BarkBarkTracker
         }
     }
 
-    // Drives one setup: runs on its own STA thread (the clipboard needs one), reports through Status.
+    // Drives one setup on its own thread, reports through Status.
     public sealed class RemoteSetup
     {
         public readonly Peer Peer;
@@ -247,7 +267,7 @@ namespace BarkBarkTracker
 
         public RemoteSetup(Peer p) { Peer = p; }
 
-        void Say(string s) { Status = s; Action<RemoteSetup> h = Changed; if (h != null) h(this); }
+        void Say(string s) { Status = s; Log.Write("setup " + Peer.Name + ": " + s); Action<RemoteSetup> h = Changed; if (h != null) h(this); }
 
         public void Start()
         {
@@ -256,17 +276,11 @@ namespace BarkBarkTracker
             t.Start();
         }
 
-        // The ways to say Yes to UAC, tried in turn until the script is fetched: Alt+Y (English),
-        // Alt+E (Turkish "Evet"), Enter, Left then Enter.
-        static readonly byte[][] YesKeys = {
-            new byte[] { 0x12, (byte)'Y' }, new byte[] { 0x12, (byte)'E' }, new byte[] { 0x0D }, new byte[] { 0x25, 0x0D } };
-
         void Run()
         {
             SetupServer server = null;
             bool rule = false;
             IntPtr window = IntPtr.Zero;
-            string clip = null;
             try
             {
                 string rd = RustDesk.Exe();
@@ -291,47 +305,29 @@ namespace BarkBarkTracker
                 if (problem != null) { Say("Could not open the firewall here: " + problem); return; }
                 rule = true;
 
-                Say("Opening RustDesk...");
+                // RustDesk's admin terminal: a shell there that already runs as administrator, so no
+                // Windows key and no UAC prompt. Keys typed into its window are plain text input.
+                Say("Opening an admin terminal on " + Peer.Name + " in RustDesk...");
                 HashSet<IntPtr> before = new HashSet<IntPtr>(Windows.Of("rustdesk"));
-                Process.Start(rd, "--connect " + id);
+                Process.Start(rd, "--terminal-admin " + id);
                 window = Windows.WaitForNew("rustdesk", before, id, Peer.Name, 30000);
-                if (window == IntPtr.Zero) { Say("RustDesk didn't open a window for " + Peer.Name + "."); return; }
-                Say("Waiting for the remote screen...");
-                Thread.Sleep(7000);
-
-                if (Clipboard.ContainsText()) clip = Clipboard.GetText();
-                Clipboard.SetText(server.Command);
-                Thread.Sleep(1500);   // RustDesk passes the clipboard over
-
-                foreach (byte[] yes in YesKeys)
+                if (window == IntPtr.Zero) { Say("RustDesk didn't open a terminal for " + Peer.Name + "."); return; }
+                Log.Write("setup: terminal window \"" + Windows.Title(window) + "\"");
+                for (int attempt = 0; attempt < 3 && !server.GotScript; attempt++)
                 {
+                    Say(attempt == 0 ? "Waiting for the terminal..." : "No answer yet, typing again...");
+                    Thread.Sleep(attempt == 0 ? 6000 : 4000);
+                    if (!Windows.Front(window)) { Say("Couldn't bring RustDesk's terminal to the front."); return; }
                     Say("Typing into " + Peer.Name + "...");
-                    if (!Windows.Front(window)) { Say("Couldn't bring RustDesk to the front."); return; }
-                    Keys.Chord(0x5B, (byte)'R');   // Win+R
-                    Thread.Sleep(900);
-                    if (Windows.Foreground() != window)
+                    if (!Keys.Type(server.Command + "\r", window))
                     {
-                        // the Windows key opened Run here, not over there: close it and stop
-                        Windows.CloseLocalRun();
-                        Say("RustDesk didn't pass the Windows key on. In RustDesk, turn on keyboard grab for that PC, then try again.");
+                        Say("Stopped typing: another window came to the front. Click Set up to try again.");
+                        Log.Write("setup: foreground became \"" + Windows.Title(Windows.Foreground()) + "\"");
                         return;
                     }
-                    Keys.Chord(0x11, (byte)'V');   // Ctrl+V
-                    Thread.Sleep(500);
-                    Keys.Chord(0x11, 0x10, 0x0D);  // Ctrl+Shift+Enter: as administrator
-                    Say("Answering the admin prompt...");
-                    Thread.Sleep(3000);
-                    if (!server.GotScript)
-                    {
-                        if (!Windows.Front(window)) { Say("Couldn't bring RustDesk to the front."); return; }
-                        Keys.Chord(yes);
-                    }
-                    for (int i = 0; i < 40 && !server.GotScript; i++) Thread.Sleep(200);
-                    if (server.GotScript) break;
-                    Keys.Chord(0x1B);   // Escape: whatever is still open over there
-                    Thread.Sleep(800);
+                    for (int i = 0; i < 75 && !server.GotScript; i++) Thread.Sleep(200);
                 }
-                if (!server.GotScript) { Say("The admin prompt over there didn't take any of the keys."); return; }
+                if (!server.GotScript) { Say("The terminal on " + Peer.Name + " didn't run the command."); return; }
 
                 Say("Installing on " + Peer.Name + "...");
                 for (int i = 0; i < 600 && !server.Done && server.Failed == null; i++) Thread.Sleep(200);
@@ -343,8 +339,7 @@ namespace BarkBarkTracker
             catch (Exception ex) { Log.Write(ex); Say("Setup failed: " + ex.Message); }
             finally
             {
-                try { if (clip != null) Clipboard.SetText(clip); else Clipboard.Clear(); } catch (Exception) { }
-                if (window != IntPtr.Zero) Windows.Close(window);
+                if (window != IntPtr.Zero && Succeeded) Windows.Close(window);   // left open when it failed: to see why
                 if (server != null) server.Dispose();
                 if (rule) SetupServer.AllowInFirewall(false, null);
                 Finished = true;
@@ -364,6 +359,36 @@ namespace BarkBarkTracker
                 uint flags = down ? 0 : Up;
                 if (vk == 0x5B || vk == 0x25 || vk == 0x26 || vk == 0x27 || vk == 0x28) flags |= Extended;
                 keybd_event(vk, (byte)MapVirtualKey(vk, 0), flags, UIntPtr.Zero);
+            }
+
+            [StructLayout(LayoutKind.Explicit, Size = 40)]
+            struct Input
+            {
+                [FieldOffset(0)] public uint Type;
+                [FieldOffset(8)] public ushort Vk;
+                [FieldOffset(10)] public ushort Scan;
+                [FieldOffset(12)] public uint Flags;
+                [FieldOffset(16)] public uint Time;
+                [FieldOffset(24)] public IntPtr Extra;
+            }
+            [DllImport("user32.dll")] static extern uint SendInput(uint n, Input[] inputs, int size);
+            [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+            const uint Unicode = 4;
+
+            // Types text as characters (any keyboard layout); "\r" is Enter. False: the window lost the front.
+            public static bool Type(string text, IntPtr window)
+            {
+                foreach (char ch in text)
+                {
+                    if (GetForegroundWindow() != window) return false;
+                    if (ch == '\r') { Chord(0x0D); continue; }
+                    Input[] two = new Input[2];
+                    two[0].Type = 1; two[0].Scan = ch; two[0].Flags = Unicode;
+                    two[1].Type = 1; two[1].Scan = ch; two[1].Flags = Unicode | Up;
+                    SendInput(2, two, Marshal.SizeOf(typeof(Input)));
+                    Thread.Sleep(12);
+                }
+                return true;
             }
 
             // Presses the keys in order, holds them, lets go in reverse.
@@ -431,6 +456,7 @@ namespace BarkBarkTracker
             }
 
             public static IntPtr Foreground() { return GetForegroundWindow(); }
+            public static string Title(IntPtr h) { return Text(h) + " [" + Class(h) + ", " + ProcessName(h) + "]"; }
 
             public static bool Front(IntPtr h)
             {
