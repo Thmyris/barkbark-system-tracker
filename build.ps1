@@ -46,7 +46,7 @@ Get-ChildItem $lib -Filter '*.dll' | ForEach-Object {
 Copy-Item (Join-Path $root 'THIRD-PARTY-NOTICES.txt') $bin -Force
 
 $app = @('App.cs', 'Program.cs', 'Native.cs', 'Theme.cs', 'Settings.cs', 'Sensors.cs', 'Devices.cs', 'Dashboard.cs',
-         'MainForm.cs', 'UpdateDialog.cs', 'Startup.cs', 'Logitech.cs', 'Processes.cs', 'Alerts.cs', 'StartupApps.cs', 'Activity.cs', 'Remote.cs', 'Share.cs', 'BarkBarkUpdater.cs') | ForEach-Object { Join-Path $root "src\$_" }
+         'MainForm.cs', 'UpdateDialog.cs', 'Startup.cs', 'Logitech.cs', 'Processes.cs', 'Alerts.cs', 'StartupApps.cs', 'Activity.cs', 'Remote.cs', 'Share.cs', 'RemoteSetup.cs', 'BarkBarkUpdater.cs') | ForEach-Object { Join-Path $root "src\$_" }
 $refs = @('/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.Web.Extensions.dll',
           '/r:System.IO.Compression.dll', '/r:System.IO.Compression.FileSystem.dll', "/r:$lib\LibreHardwareMonitorLib.dll")
 $icon = Join-Path $root 'assets\app.ico'

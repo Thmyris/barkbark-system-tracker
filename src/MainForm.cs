@@ -17,6 +17,7 @@ namespace BarkBarkTracker
     {
         // ---- for the tests ----
         internal static bool TestMode = false;                    // no update check, no device timer
+        internal static bool ShareSetup;                          // /share-setup: set up from another PC
         internal static bool StartMinimized;                      // /minimized: started by Start with Windows
         internal static bool ShowQuietly;                         // /behind: a debug restart while you were in another window
         internal static IntPtr ShowBehind;                        // ...and the window it was under
@@ -93,6 +94,12 @@ namespace BarkBarkTracker
             machinesPage.Controls.Add(MachinesDash);
             machinesPage.Resize += delegate { FitMachines(); };
             MachinesDash.MouseWheel += OnOverviewWheel;
+            MachinesDash.MouseUp += delegate(object o, MouseEventArgs e)
+            {
+                Meter m = MachinesDash.MeterAt(e.Location);
+                if (m != null && e.Button == MouseButtons.Left && m.Tag != null && m.Tag.StartsWith("setup:", StringComparison.Ordinal))
+                    StartSetup(m.Tag.Substring(6));
+            };
             machinesPage.MouseWheel += OnOverviewWheel;
 
             SensorGrid = MakeGrid(new[] { "Sensor", "Type", "Value", "Min", "Max" }, new[] { 46, 16, 14, 12, 12 });
@@ -122,6 +129,15 @@ namespace BarkBarkTracker
             BuildMenus();
             BuildOverview();
             if (!TestMode) StartMachines();
+            if (!TestMode && ShareSetup && admin)
+            {
+                Settings.Set("share", "on");
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try { SetStartup(true); Post(delegate { ShowStartup(true); }); }
+                    catch (Exception ex) { Log.Write(ex); }
+                });
+            }
             if (!TestMode && ShareOn) SetShare(true, false);
 
             if (App.IsDebug && !TestMode) StartWatchingBuilds();
@@ -1538,9 +1554,25 @@ namespace BarkBarkTracker
                 if (remote == null || t.Status.Length > 0 || !t.Peer.Online)
                 {
                     string why = !t.Peer.Online ? "Offline" + LastSeen(t.Peer) + "." :
-                                 t.Status == "no tracker sharing there" ? "No tracker shares this machine. Install BarkBark System Tracker there and turn on Options → Share over Tailscale." :
+                                 t.Status == "no tracker sharing there" ? "No tracker shares this machine." :
                                  t.Status.Length > 0 ? t.Status : "Connecting...";
-                    if (remote == null) cards.Add(new Card { Key = "m.none", Title = t.Peer.Name, Subtitle = OsName(t.Peer.Os) + "  " + t.Peer.Ip, Accent = Theme.SubText, Empty = why });
+                    if (remote == null)
+                    {
+                        Card none = new Card { Key = "m.none", Title = t.Peer.Name, Subtitle = OsName(t.Peer.Os) + "  " + t.Peer.Ip, Accent = Theme.SubText, Empty = why };
+                        RemoteSetup run;
+                        Setups.TryGetValue(t.Peer.Name, out run);
+                        if (t.Peer.Online && (run != null || (t.Status == "no tracker sharing there" && RustDesk.Exe() != null)))
+                        {
+                            none.Meters.Add(new Meter(why, null, "", Theme.SubText) { Dim = true });
+                            if (run != null && !run.Finished) none.Meters.Add(new Meter(run.Status, null, "working...", Theme.Warn));
+                            else
+                            {
+                                if (run != null) none.Meters.Add(new Meter(run.Status, null, "", run.Succeeded ? Theme.Good : Theme.Warn));
+                                none.Meters.Add(new Meter("Install the tracker there with sharing on, through RustDesk", null, "Set up ▸", Theme.Accent) { Tag = "setup:" + t.Peer.Name });
+                            }
+                        }
+                        cards.Add(none);
+                    }
                     else cards.Insert(0, new Card { Key = "m.status", Title = t.Peer.Name, Subtitle = "last reading", Accent = Theme.Warn, Empty = why });
                 }
             }
@@ -1554,6 +1586,24 @@ namespace BarkBarkTracker
         internal ToolStripMenuItem ShareItem;
         ShareServer share;
         internal bool ShareOn { get { return Settings.Get("share") == "on"; } }
+
+        // ---- one-click setup of another Windows PC, through RustDesk ----
+
+        internal readonly Dictionary<string, RemoteSetup> Setups = new Dictionary<string, RemoteSetup>();
+
+        internal void StartSetup(string name)
+        {
+            TrackerClient t;
+            RemoteSetup run;
+            if (!Trackers.TryGetValue(name, out t)) return;
+            if (Setups.TryGetValue(name, out run) && !run.Finished) return;
+            if (!admin) { Tell("Setting up another PC needs the tracker to run as administrator here."); return; }
+            run = new RemoteSetup(t.Peer);
+            Setups[name] = run;
+            run.Changed += delegate { Post(delegate { if (SelectedMachine == name) FillMachines(); }); };
+            run.Start();
+            FillMachines();
+        }
 
         // This PC's Overview as JSON (asked from the share server's threads).
         internal string OverviewJson()

@@ -290,6 +290,7 @@ namespace BarkBarkTracker
         Thread thread;
         volatile bool stopping;
         public int Port = ShareServer.Port;
+        public int OtherPort = App.IsDebug ? 47561 : 47562;   // a debug copy there, or a release one for this debug copy
 
         public TrackerClient(Peer p) { Peer = p; }
 
@@ -314,6 +315,12 @@ namespace BarkBarkTracker
                 if (!Peer.Online) { Status = "offline"; Raise(); return; }
                 string error;
                 string json = Fetch("http://" + Peer.Ip + ":" + Port + "/overview", out error);
+                if (json == null && OtherPort > 0)
+                {
+                    string e2;
+                    string j2 = Fetch("http://" + Peer.Ip + ":" + OtherPort + "/overview", out e2);
+                    if (j2 != null) { int p = Port; Port = OtherPort; OtherPort = p; json = j2; }
+                }
                 if (json != null)
                 {
                     try

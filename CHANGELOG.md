@@ -6,6 +6,10 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.22)
 
+- **Set up another Windows PC with one click:** on a PC of yours with no tracker, click
+  "Set up". It installs the tracker there through RustDesk, with sharing and Start with Windows
+  on, and its readings show up here.
+
 - **Point at a graph to see its details:** the value at that moment and how long ago; on the
   disk and network strips, what was read and written in that 100 ms; on the per-core bars,
   each core's load.
