@@ -6,6 +6,10 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.22)
 
+- **New Machines page: your other computers on Tailscale.** Linux machines are read over SSH
+  with your own keys, nothing installed on them: CPU, cores, temperature, memory, disks with
+  burst/batch patterns, free space, network, NVIDIA GPU. Machines it can't read say why.
+
 - **Shows which apps make the bursts:** under each disk and network pattern, the apps that
   were busy in its busy seconds, with their share.
 - **Overview fits your window:** it zooms to fill the window without scrolling, header and

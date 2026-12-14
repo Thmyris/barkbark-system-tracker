@@ -87,6 +87,7 @@ static class TrackerTests
             Step("activity", TestActivity);
             Step("debug copy", TestDebugBuildWatch);
             Step("bursts by app", TestWhoAndZoom);
+            Step("machines", TestMachines);
             Step("pages", TestPages);
             Step("small window", TestSmallWindow);
             Step("updates", TestUpdates);
@@ -880,6 +881,132 @@ static class TrackerTests
         Check("zoom", "on a 3440×1440 screen the text is at least 1.5× the unzoomed size and it all fits", wideFits && wideZ >= 1.5f,
               "zoom " + wideZ.ToString("0.00") + " × scaling " + Theme.Scale.ToString("0.00") + ", " + wideCols + " columns");
         Ui(delegate { form.Size = new Size(1180, 780); });
+    }
+
+    // Other machines on the tailnet: parsing, then the real ones that SSH gets into.
+    static List<string> Frame(double uptime, long user, long idle, long rxBytes, long txBytes, long sectorsRead, long sectorsWritten, long msBusy)
+    {
+        return new List<string>
+        {
+            "@@T " + uptime.ToString(CultureInfo.InvariantCulture),
+            "cpu  " + user + " 0 0 " + idle + " 0 0 0 0 0 0",
+            "cpu0 " + user / 2 + " 0 0 " + idle / 2 + " 0 0 0 0 0 0",
+            "cpu1 " + user / 2 + " 0 0 " + idle / 2 + " 0 0 0 0 0 0",
+            "MemTotal:        8000000 kB", "MemAvailable:    6000000 kB", "Cached:          1000000 kB", "SwapTotal:       1000000 kB", "SwapFree:         900000 kB",
+            "@@L 0.52 0.40 0.31 2/345 9999",
+            "@@N   eth0: " + rxBytes + " 100 0 0 0 0 0 0 " + txBytes + " 50 0 0 0 0 0 0",
+            "@@N     lo: 999999 10 0 0 0 0 0 0 999999 10 0 0 0 0 0 0",
+            "@@N docker0: 5 1 0 0 0 0 0 0 5 1 0 0 0 0 0 0",
+            "@@D    8       0 sda 100 0 " + sectorsRead + " 0 200 0 " + sectorsWritten + " 0 0 " + msBusy + " 0",
+            "@@D    8       1 sda1 100 0 " + sectorsRead + " 0 200 0 " + sectorsWritten + " 0 0 " + msBusy + " 0",
+            "@@D    7       0 loop0 1 0 8 0 0 0 0 0 0 0 0",
+            "@@Z cpu-thermal 51540",
+            "@@H nvme 38850",
+            "@@G NVIDIA GeForce RTX 3060, 12, 2048, 12288, 45, 30.5",
+            "@@F /dev/sda1 1000000 250000 750000 25% /",
+            "@@F /dev/sda2 2000000 1900000 100000 95% /mnt/data files",
+            "@@E"
+        };
+    }
+
+    static void TestMachines()
+    {
+        RemoteParser parser = new RemoteParser();
+        RemoteSample first = parser.Add(Frame(100, 1000, 9000, 1000000, 500000, 2000, 4000, 100), DateTime.Now);
+        RemoteSample s = parser.Add(Frame(102, 1400, 9600, 3000000, 1500000, 2000 + 4096, 4000 + 8192, 100 + 500), DateTime.Now);
+        Check("machines", "the first reading only sets the start", first == null, "");
+        bool ok = s != null;
+        string got = "";
+        if (s != null)
+        {
+            RemoteDisk d = s.Disks.Count == 1 ? s.Disks[0] : null;
+            RemoteNet n = s.Nets.Count == 1 ? s.Nets[0] : null;
+            got = "cpu " + s.CpuPct + " cores " + s.Cores + " disks " + s.Disks.Count + " nets " + s.Nets.Count + " temp " + s.CpuTemp + " fs " + s.Filesystems.Count + " gpu " + s.Gpus.Count;
+            ok = Math.Abs(s.CpuPct - 40) < 0.01 && s.Cores == 2 && s.CorePct.Length == 2
+                 && d != null && d.Name == "sda" && Math.Abs(d.ReadBps - 4096 * 512 / 2.0) < 1 && Math.Abs(d.WriteBps - 8192 * 512 / 2.0) < 1 && Math.Abs(d.BusyPct - 25) < 0.01
+                 && n != null && n.Name == "eth0" && Math.Abs(n.DownBps - 1000000) < 1 && Math.Abs(n.UpBps - 500000) < 1
+                 && s.CpuTemp.HasValue && Math.Abs(s.CpuTemp.Value - 51.54f) < 0.01 && s.Load == "0.52 0.40 0.31" && s.Running == 2 && s.Tasks == 345
+                 && s.MemTotalKb == 8000000 && s.MemAvailKb == 6000000 && s.SwapTotalKb - s.SwapFreeKb == 100000
+                 && s.Filesystems.Count == 2 && s.Filesystems[1].Mount == "/mnt/data files" && s.Gpus.Count == 1 && s.Gpus[0].MemTotalMb == 12288;
+        }
+        Check("machines", "a Linux reading becomes CPU, memory, disks (whole disks only), network (real adapters only), temps, GPU, file systems", ok, got);
+
+        string json = "{\"Self\":{\"HostName\":\"me\"},\"Peer\":{\"k1\":{\"HostName\":\"Box One\",\"DNSName\":\"box-one.tail1234.ts.net.\",\"OS\":\"linux\",\"Online\":true,\"TailscaleIPs\":[\"100.1.2.3\",\"fd7a::1\"]}," +
+                      "\"k2\":{\"HostName\":\"Phone\",\"DNSName\":\"phone.tail1234.ts.net.\",\"OS\":\"android\",\"Online\":false,\"TailscaleIPs\":[\"100.1.2.4\"],\"LastSeen\":\"2026-12-13T10:00:00Z\"}}}";
+        List<Peer> peers = Tailnet.Parse(json);
+        Check("machines", "the tailnet's machines are read from tailscale status", peers.Count == 2 && peers[0].Name == "box-one" && peers[0].Ip == "100.1.2.3" && peers[0].Online && peers[0].Os == "linux" && !peers[1].Online,
+              peers.Count + " peers");
+
+        // the real tailnet
+        List<Peer> real = Tailnet.Peers();
+        if (real == null) { Check("machines", "real tailnet (skipped: Tailscale not running)", true, ""); return; }
+        Ui(delegate { form.Size = new Size(1920, 1040); SelectTab(MainForm.MachinesTab); form.SetPeers(real); });
+        Stopwatch sw = Stopwatch.StartNew();
+        List<string> readable = new List<string>();
+        while (sw.ElapsedMilliseconds < 45000)
+        {
+            readable = Ui(delegate
+            {
+                List<string> r = new List<string>();
+                foreach (RemoteHost h in form.Remotes.Values) if (h.Last != null) r.Add(h.Peer.Name);
+                return r;
+            });
+            bool waiting = Ui(delegate
+            {
+                foreach (RemoteHost h in form.Remotes.Values)
+                    if (h.Supported && h.Peer.Online && h.Last == null && (h.Status == "" || h.Status == "connecting...")) return true;
+                return false;
+            });
+            if (!waiting && readable.Count > 0) break;
+            Thread.Sleep(250);
+        }
+        Thread.Sleep(2500);   // a few readings for the graphs
+        string statuses = Ui(delegate
+        {
+            string r = "";
+            foreach (RemoteHost h in form.Remotes.Values) if (h.Supported && h.Peer.Online) r += h.Peer.Name + "=" + (h.Last != null ? "data" : h.Status) + "; ";
+            return r;
+        });
+        Ui(delegate { form.FillMachines(); Picture("machines"); });
+        Check("machines", "real Linux machines are read over SSH", readable.Count > 0, statuses + " in " + sw.ElapsedMilliseconds + " ms");
+        bool cardsOk = Ui(delegate
+        {
+            foreach (string name in readable)
+            {
+                bool sys = false, disks = false;
+                foreach (Card c in form.MachinesDash.Cards) { if (c.Key == "m." + name && c.Big.EndsWith("%")) sys = true; if (c.Key == "m." + name + ".disks") disks = true; }
+                if (!sys || !disks) return false;
+            }
+            return true;
+        });
+        Check("machines", "each readable machine gets its system, disk and network cards", cardsOk, string.Join(", ", readable.ToArray()));
+
+        // the ssh sessions end with the tracker
+        List<int> sshPids = new List<int>();
+        foreach (Process p in Process.GetProcessesByName("ssh"))
+            try { if (ParentPid(p.Id) == Process.GetCurrentProcess().Id) sshPids.Add(p.Id); } catch (Exception) { }
+        Ui(delegate { foreach (RemoteHost h in form.Remotes.Values) h.Stop(); });
+        Thread.Sleep(1500);
+        int left = 0;
+        foreach (int pid in sshPids) try { Process.GetProcessById(pid); left++; } catch (ArgumentException) { }
+        Check("machines", "stopping ends the ssh sessions", sshPids.Count > 0 && left == 0, sshPids.Count + " sessions, " + left + " left");
+        Ui(delegate { SelectTab(0); form.Size = new Size(1180, 780); });
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROCESS_BASIC_INFORMATION { public IntPtr Reserved1, PebBaseAddress, Reserved2_0, Reserved2_1, UniqueProcessId, InheritedFromUniqueProcessId; }
+    [DllImport("ntdll.dll")]
+    static extern int NtQueryInformationProcess(IntPtr process, int infoClass, ref PROCESS_BASIC_INFORMATION info, int size, out int returned);
+
+    static int ParentPid(int pid)
+    {
+        using (Process p = Process.GetProcessById(pid))
+        {
+            PROCESS_BASIC_INFORMATION pbi = new PROCESS_BASIC_INFORMATION();
+            int ret;
+            NtQueryInformationProcess(p.Handle, 0, ref pbi, Marshal.SizeOf(pbi), out ret);
+            return pbi.InheritedFromUniqueProcessId.ToInt32();
+        }
     }
 
     // The debug copy's "a new build is in place" check (the restart itself opens a window: not run here).

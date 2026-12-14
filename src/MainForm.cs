@@ -67,7 +67,7 @@ namespace BarkBarkTracker
 
             header = new Header(this) { Dock = DockStyle.Top, Height = Theme.Px(64) };
             tabs = new TabBar { Dock = DockStyle.Top, Height = Theme.Px(40) };
-            tabs.Items.AddRange(new[] { "Overview", "Sensors", "Devices", "Apps", "Startup", "Log" });
+            tabs.Items.AddRange(new[] { "Overview", "Sensors", "Devices", "Apps", "Startup", "Log", "Machines" });
 
             Dash = new Dashboard { Location = Point.Empty };
             overviewPage = new DoubleBufferedPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.Back };
@@ -76,12 +76,19 @@ namespace BarkBarkTracker
             // after the layout pass the change may come from: inside it, the new heights would be undone
             Dash.ZoomChanged += delegate
             {
-                if (IsHandleCreated) BeginInvoke((MethodInvoker)delegate { header.Zoom = Dash.Zoom; tabs.Zoom = Dash.Zoom; });
-                else { header.Zoom = Dash.Zoom; tabs.Zoom = Dash.Zoom; }
+                if (IsHandleCreated) BeginInvoke((MethodInvoker)delegate { header.Zoom = Dash.Zoom; tabs.Zoom = Dash.Zoom; if (MachinesDash != null) MachinesDash.Zoom = Dash.Zoom; });
+                else { header.Zoom = Dash.Zoom; tabs.Zoom = Dash.Zoom; if (MachinesDash != null) MachinesDash.Zoom = Dash.Zoom; }
             };
             LoadZoom();
             Dash.MouseWheel += OnOverviewWheel;
             overviewPage.MouseWheel += OnOverviewWheel;
+
+            MachinesDash = new Dashboard { Location = Point.Empty };
+            machinesPage = new DoubleBufferedPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.Back };
+            machinesPage.Controls.Add(MachinesDash);
+            machinesPage.Resize += delegate { FitMachines(); };
+            MachinesDash.MouseWheel += OnOverviewWheel;
+            machinesPage.MouseWheel += OnOverviewWheel;
 
             SensorGrid = MakeGrid(new[] { "Sensor", "Type", "Value", "Min", "Max" }, new[] { 46, 16, 14, 12, 12 });
             DeviceGrid = MakeGrid(new[] { "Device", "Type", "Plugged into / via", "Battery", "Since" }, new[] { 30, 12, 27, 12, 19 });
@@ -96,7 +103,7 @@ namespace BarkBarkTracker
             StartupGrid = MakeGrid(new[] { "Name", "Status", "Publisher", "Command", "Where" }, new[] { 18, 8, 16, 40, 18 });
             StartupGrid.ShowCellToolTips = true;
 
-            pages = new Control[] { overviewPage, Wrap(SensorGrid), Wrap(DeviceGrid), Wrap(AppGrid), Wrap(StartupGrid), Wrap(LogGrid) };
+            pages = new Control[] { overviewPage, Wrap(SensorGrid), Wrap(DeviceGrid), Wrap(AppGrid), Wrap(StartupGrid), Wrap(LogGrid), machinesPage };
             foreach (Control p in pages) { p.Visible = false; Controls.Add(p); }
             Controls.Add(tabs);
             Controls.Add(header);
@@ -174,6 +181,7 @@ namespace BarkBarkTracker
             if (sensors != null) sensors.Dispose();
             if (processMonitor != null) processMonitor.Dispose();   // stops the network session
             if (activity != null) activity.Dispose();
+            foreach (RemoteHost h in Remotes.Values) h.Stop();   // their ssh sessions
             base.OnFormClosed(e);
         }
 
@@ -273,6 +281,7 @@ namespace BarkBarkTracker
             if (tabs.Selected == 1) FillSensors();
             if (tabs.Selected == 3) FillApps();
             if (tabs.Selected == 4) FillStartup();
+            if (tabs.Selected == MachinesTab) { StartMachines(); FillMachines(); }
             DarkScrollBars(pages[tabs.Selected]);
         }
 
@@ -347,7 +356,7 @@ namespace BarkBarkTracker
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            if (tabs.Selected == 0 && (keyData & Keys.Control) != 0)
+            if ((tabs.Selected == 0 || tabs.Selected == MachinesTab) && (keyData & Keys.Control) != 0)
             {
                 Keys k = keyData & Keys.KeyCode;
                 if (k == Keys.Oemplus || k == Keys.Add) { ZoomStep(1); return true; }
@@ -1342,6 +1351,226 @@ namespace BarkBarkTracker
                       what == "Battery low" ? Theme.Bad : what == "Plugged in" || what == "Connected" ? Theme.Good : Theme.Text;
             LogGrid.Rows[0].Cells[1].Style.ForeColor = c;
             while (LogGrid.Rows.Count > 2000) LogGrid.Rows.RemoveAt(LogGrid.Rows.Count - 1);
+        }
+
+        // ---- Machines: the other computers on the Tailscale network ----
+
+        internal Dashboard MachinesDash;
+        internal Panel machinesPage;
+        internal readonly Dictionary<string, RemoteHost> Remotes = new Dictionary<string, RemoteHost>(StringComparer.OrdinalIgnoreCase);
+        internal string TailnetProblem = "Looking for machines...";
+        bool machinesStarted, machinesDirty;
+        readonly System.Windows.Forms.Timer machinesTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+        int peerCheck;
+        internal const int MachinesTab = 6;
+
+        void FitMachines()
+        {
+            if (MachinesDash == null) return;
+            MachinesDash.FitHeight = machinesPage.ClientSize.Height;
+            int w = machinesPage.ClientSize.Width;
+            if (w > 0 && MachinesDash.Width != w) MachinesDash.Width = w;
+            if (machinesPage.ClientSize.Width != MachinesDash.Width && machinesPage.ClientSize.Width > 0) MachinesDash.Width = machinesPage.ClientSize.Width;
+        }
+
+        // Started the first time the page is shown; then runs until the tracker closes.
+        internal void StartMachines()
+        {
+            if (machinesStarted) return;
+            machinesStarted = true;
+            machinesTimer.Tick += delegate
+            {
+                if (++peerCheck % 60 == 0) RefreshPeers();
+                if (machinesDirty && tabs.Selected == MachinesTab) { machinesDirty = false; FillMachines(); }
+            };
+            machinesTimer.Start();
+            RefreshPeers();
+            FillMachines();
+        }
+
+        void RefreshPeers()
+        {
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<Peer> peers = null;
+                try { peers = Tailnet.Peers(); } catch (Exception ex) { Log.Write(ex); }
+                Post(delegate { SetPeers(peers); });
+            });
+        }
+
+        internal void SetPeers(List<Peer> peers)
+        {
+            if (peers == null)
+            {
+                TailnetProblem = Tailnet.Exe() == null ? "Tailscale isn't installed." : "Tailscale isn't running or didn't answer.";
+                machinesDirty = true;
+                FillMachines();
+                return;
+            }
+            TailnetProblem = peers.Count == 0 ? "No other machines on your tailnet." : "";
+            foreach (Peer p in peers)
+            {
+                RemoteHost h;
+                if (!Remotes.TryGetValue(p.Name, out h))
+                {
+                    h = new RemoteHost(p);
+                    h.Updated += delegate { machinesDirty = true; };
+                    Remotes[p.Name] = h;
+                }
+                bool cameOnline = p.Online && !h.Peer.Online;
+                h.Peer.Online = p.Online;
+                h.Peer.Ip = p.Ip;
+                h.Peer.LastSeen = p.LastSeen;
+                if (h.Supported && p.Online && (cameOnline || !h.Running)) h.Start();
+            }
+            machinesDirty = true;
+            FillMachines();
+        }
+
+        internal void FillMachines()
+        {
+            if (MachinesDash == null) return;
+            List<Card> cards = new List<Card>();
+            int group = 0;
+            List<RemoteHost> offline = new List<RemoteHost>(), other = new List<RemoteHost>();
+            foreach (RemoteHost h in Remotes.Values)
+            {
+                if (!h.Peer.Online) { offline.Add(h); continue; }
+                bool hasData;
+                lock (h) hasData = h.Last != null;
+                if (!h.Supported || !hasData) { other.Add(h); continue; }
+                cards.AddRange(MachineCards(h, group++));
+            }
+            if (other.Count > 0)
+            {
+                Card c = new Card { Key = "m.other", Title = "Not read", Subtitle = "online", Accent = Theme.SubText, Group = group++ };
+                bool sshHint = false;
+                foreach (RemoteHost h in other)
+                {
+                    c.Lines.Add(Line.Text(new Span(h.Peer.Name + "  ", T, true), new Span(OsName(h.Peer.Os) + "  " + h.Peer.Ip, D)));
+                    string why = !h.Supported ? "only Linux is read for now" : h.Status.StartsWith("no SSH", StringComparison.Ordinal) ? "no SSH: port 22 closed" :
+                                 h.Status.StartsWith("SSH is there", StringComparison.Ordinal) ? "SSH is open, but no key of yours gets in" : h.Status.Length > 0 ? h.Status : "connecting...";
+                    if (h.Status.StartsWith("no SSH", StringComparison.Ordinal)) sshHint = true;
+                    c.Lines.Add(Line.Text(new Span("  " + why, h.Supported ? Theme.Warn : S)));
+                }
+                if (sshHint) c.Lines.Add(Line.Text(new Span("To read a Linux one: sudo tailscale set --ssh on it", S)));
+                cards.Add(c);
+            }
+            if (offline.Count > 0)
+            {
+                Card c = new Card { Key = "m.offline", Title = "Offline", Accent = Theme.SubText, Group = group++ };
+                foreach (RemoteHost h in offline)
+                    c.Lines.Add(Line.Text(new Span(h.Peer.Name + "  ", S, true), new Span(OsName(h.Peer.Os) + LastSeen(h.Peer), D)));
+                cards.Add(c);
+            }
+            if (cards.Count == 0)
+                cards.Add(new Card { Key = "m.none", Title = "Machines", Subtitle = "Tailscale network", Empty = TailnetProblem.Length > 0 ? TailnetProblem : "No other machines on your tailnet.", Accent = Theme.SubText });
+            MachinesDash.SetCards(cards);
+            FitMachines();
+        }
+
+        static string OsName(string os)
+        {
+            switch ((os ?? "").ToLowerInvariant())
+            {
+                case "linux": return "Linux";
+                case "windows": return "Windows";
+                case "macos": return "macOS";
+                case "android": return "Android";
+                case "ios": return "iOS";
+                default: return os ?? "";
+            }
+        }
+
+        static string LastSeen(Peer p)
+        {
+            DateTime t;
+            if (string.IsNullOrEmpty(p.LastSeen) || !DateTime.TryParse(p.LastSeen, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out t) || t.Year < 2000) return "";
+            return "  · seen " + Fmt.Span(DateTime.UtcNow - t) + " ago";
+        }
+
+        // A Linux machine: the system card, then disks and network.
+        List<Card> MachineCards(RemoteHost h, int group)
+        {
+            List<Card> cards = new List<Card>();
+            RemoteSample s;
+            lock (h) s = h.Last;
+            Card sys = new Card { Key = "m." + h.Peer.Name, Title = h.Peer.Name, Accent = Theme.Cpu, Group = group, Graph = h.Cpu, BigNote = "load" };
+            cards.Add(sys);
+            if (s == null) { sys.Subtitle = h.Peer.Ip; sys.Graph = null; sys.Empty = MachineHint(h); return cards; }
+            sys.Subtitle = (h.System_.Length > 0 ? h.System_ + " · " : "") + s.Cores + " cores · up " + Fmt.Span(TimeSpan.FromSeconds(s.UptimeS));
+            sys.Big = s.CpuPct.ToString("0.0", CultureInfo.InvariantCulture) + "%";
+            if (h.Status.Length > 0) sys.Lines.Add(Line.Text(new Span(h.Status, Theme.Warn)));
+            float? temp = s.CpuTemp ?? s.HottestTemp;
+            sys.Facts.Add(new Fact("temp", temp.HasValue ? Fmt.Temp(temp) : "–", temp.HasValue ? Theme.TempColor(temp) : D));
+            sys.Facts.Add(new Fact("load", s.Load, T));
+            sys.Facts.Add(new Fact("tasks", s.Running + " / " + s.Tasks, T));
+            long usedKb = s.MemTotalKb - s.MemAvailKb;
+            sys.Facts.Add(new Fact("memory", Fmt.Bytes(usedKb * 1024) + " / " + Fmt.Bytes(s.MemTotalKb * 1024), T));
+            sys.Facts.Add(new Fact("cached", Fmt.Bytes(s.CachedKb * 1024), T));
+            if (s.SwapTotalKb > 0) sys.Facts.Add(new Fact("swap", Fmt.Bytes((s.SwapTotalKb - s.SwapFreeKb) * 1024) + " / " + Fmt.Bytes(s.SwapTotalKb * 1024), s.SwapFreeKb < s.SwapTotalKb / 2 ? Theme.Warn : T));
+            if (s.CorePct.Length > 1)
+            {
+                int busiest = 0;
+                for (int i = 1; i < s.CorePct.Length; i++) if (s.CorePct[i] > s.CorePct[busiest]) busiest = i;
+                sys.Lines.Add(Line.Text(new Span("per core " + s.CorePct.Length + " · busiest ", S), new Span("#" + busiest + " " + s.CorePct[busiest].ToString("0", CultureInfo.InvariantCulture) + "%", T, true)));
+                sys.Lines.Add(Line.Of(s.CorePct));
+            }
+            if (s.MemTotalKb > 0) sys.Meters.Add(new Meter("memory", (float)usedKb / s.MemTotalKb, ((float)usedKb / s.MemTotalKb * 100).ToString("0", CultureInfo.InvariantCulture) + "% used", Theme.Ram));
+            foreach (RemoteGpu g in s.Gpus)
+            {
+                sys.Lines.Add(Line.Text(new Span(g.Name + "  ", Theme.Gpu, true), new Span(g.Load.HasValue ? g.Load.Value.ToString("0") + "% " : "", T, true),
+                                        new Span(g.Temp.HasValue ? " " + Fmt.Temp(g.Temp) : "", Theme.TempColor(g.Temp)),
+                                        new Span(g.Power.HasValue ? "  " + g.Power.Value.ToString("0") + " W" : "", T)));
+                if (g.MemTotalMb.HasValue && g.MemTotalMb.Value > 0)
+                    sys.Meters.Add(new Meter("video memory", g.MemUsedMb / g.MemTotalMb, Fmt.Mb(g.MemUsedMb) + " / " + Fmt.Mb(g.MemTotalMb), Theme.Gpu));
+            }
+
+            Card disks = new Card { Key = "m." + h.Peer.Name + ".disks", Title = "Disks", Subtitle = h.Peer.Name, Accent = Theme.Disk, Group = group, BigNote = "r+w" };
+            double total = 0;
+            foreach (RemoteDisk d in s.Disks)
+            {
+                total += d.ReadBps + d.WriteBps;
+                bool idle = d.Read.Kind == "idle" && d.Write.Kind == "idle" && d.ReadBps + d.WriteBps < 1024;
+                disks.Lines.Add(Line.Text(new Span(d.Name + " ", idle ? S : T, true), new Span(idle ? " idle" : " busy " + d.BusyPct.ToString("0", CultureInfo.InvariantCulture) + "%", idle ? D : d.BusyPct >= 90 ? Theme.Warn : S)));
+                if (idle) continue;
+                disks.Lines.Add(IoLine(" R", d.ReadBps, d.ReadIops, d.ReadIops > 0 ? d.ReadBps / d.ReadIops : 0, -1, "io", Theme.Read));
+                disks.Lines.Add(IoLine(" W", d.WriteBps, d.WriteIops, d.WriteIops > 0 ? d.WriteBps / d.WriteIops : 0, -1, "io", Theme.Write));
+                disks.Lines.Add(PatternLine(" R", d.Read));
+                disks.Lines.Add(PatternLine(" W", d.Write));
+            }
+            foreach (RemoteFs f in s.Filesystems)
+                if (f.SizeKb > 0)
+                    disks.Meters.Add(new Meter(f.Mount, (float)f.UsedKb / f.SizeKb, Fmt.Bytes((f.SizeKb - f.UsedKb) * 1024) + " free", f.UsedKb > f.SizeKb * 0.95 ? Theme.Warn : Theme.Disk));
+            disks.Big = Rate(total);
+            disks.Empty = "No disks.";
+            cards.Add(disks);
+
+            Card net = new Card { Key = "m." + h.Peer.Name + ".net", Title = "Network", Subtitle = h.Peer.Name, Accent = Theme.Net, Group = group, Graph = h.Down, Graph2 = h.Up, GraphScale = 0, GraphColor = Theme.Read, BigNote = "↓" };
+            double down = 0;
+            int shown = 0;
+            foreach (RemoteNet n in s.Nets)
+            {
+                down += n.DownBps;
+                if (shown++ >= 3) continue;
+                net.Lines.Add(Line.Text(new Span(n.Name + "  ", T, true), new Span("since up ↓ " + Fmt.Bytes(n.DownTotal) + "  ↑ " + Fmt.Bytes(n.UpTotal), S)));
+                net.Lines.Add(Line.Text(new Span(" ↓ ", Theme.Read, true), new Span(Pad(Rate(n.DownBps), 9), Theme.Read, true), new Span("   ↑ ", Theme.Write, true), new Span(Pad(Rate(n.UpBps), 9), Theme.Write, true)));
+                net.Lines.Add(PatternLine(" ↓", n.Down));
+                net.Lines.Add(PatternLine(" ↑", n.Up));
+            }
+            net.Big = Rate(down);
+            net.Empty = "No network adapters.";
+            cards.Add(net);
+            return cards;
+        }
+
+        static string MachineHint(RemoteHost h)
+        {
+            if (h.Status.StartsWith("no SSH", StringComparison.Ordinal))
+                return "No SSH (port 22 closed). To read it, turn on Tailscale SSH there: sudo tailscale set --ssh";
+            if (h.Status.StartsWith("SSH is there", StringComparison.Ordinal))
+                return "SSH is open, but none of your keys gets in. Add your public key there.";
+            return h.Status.Length > 0 ? h.Status : "Connecting...";
         }
 
         // ---- header, uptime ----
