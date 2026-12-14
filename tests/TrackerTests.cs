@@ -90,7 +90,6 @@ static class TrackerTests
             Step("machines", TestMachines);
             Step("share", TestShare);
             Step("hover", TestHover);
-            Step("setup", TestRemoteSetup);
             Step("pages", TestPages);
             Step("small window", TestSmallWindow);
             Step("updates", TestUpdates);
@@ -1052,63 +1051,6 @@ static class TrackerTests
         Card net = back.Find(delegate(Card c) { return c.Key == "net"; });
         Check("hover", "a shared Overview keeps the graph labels", net != null && net.GraphLabel == "↓" && net.Graph2Label == "↑", net == null ? "no net card" : net.GraphLabel + net.Graph2Label);
         Ui(delegate { form.Size = new Size(1180, 780); });
-    }
-
-    // One-click setup of another PC: RustDesk's saved machines, and the one-time file server.
-    static void TestRemoteSetup()
-    {
-        string dir = Path.Combine(Path.GetTempPath(), "bbst-test-rustdesk-" + Guid.NewGuid().ToString("N").Substring(0, 6));
-        Directory.CreateDirectory(Path.Combine(dir, "peers"));
-        File.WriteAllText(Path.Combine(dir, @"peers\111222333.toml"), "password = []\n[info]\nusername = 'x'\nhostname = 'Work-PC'\nplatform = 'Windows'\n");
-        File.WriteAllText(Path.Combine(dir, @"peers\444555666.toml"), "password = [\n    12,\n]\n[info]\nhostname = 'other'\n");
-        File.WriteAllText(Path.Combine(dir, @"peers\777.toml"), "password = [1, 2, 3]\n[info]\nhostname = 'saved'\n");
-        string was = RustDesk.ConfigDir;
-        RustDesk.ConfigDir = dir;
-        try
-        {
-            Check("setup", "finds a machine's RustDesk ID by its name", RustDesk.IdFor("work-pc") == "111222333" && RustDesk.IdFor("nope") == null, RustDesk.IdFor("work-pc") ?? "null");
-            Check("setup", "knows whether RustDesk remembers the password", !RustDesk.RemembersPassword("111222333") && RustDesk.RemembersPassword("777") && RustDesk.RemembersPassword("444555666"), "");
-        }
-        finally { RustDesk.ConfigDir = was; Directory.Delete(dir, true); }   // made by this test
-
-        string problem;
-        string src = SetupServer.SourceDir(out problem);
-        if (src == null) src = AppDomain.CurrentDomain.BaseDirectory.Replace(@"\tests\bin\", @"\bin\");
-        bool hasExe = File.Exists(Path.Combine(src, "BBSystemTracker.exe"));
-        byte[] zip = hasExe ? SetupServer.Pack(src) : new byte[0];
-        List<string> names = new List<string>();
-        if (hasExe)
-            using (System.IO.Compression.ZipArchive z = new System.IO.Compression.ZipArchive(new MemoryStream(zip)))
-                foreach (System.IO.Compression.ZipArchiveEntry e in z.Entries) names.Add(e.Name);
-        Check("setup", "packs the tracker and its DLLs", names.Contains("BBSystemTracker.exe") && names.Contains("LibreHardwareMonitorLib.dll"), src + ": " + string.Join(" ", names.ToArray()));
-
-        using (SetupServer server = new SetupServer(System.Net.IPAddress.Loopback, 0, null, zip))
-        {
-            string err;
-            Check("setup", "the typed command is short", server.Command.Length < 200 && server.Command.StartsWith("powershell"), server.Command.Length + ": " + server.Command);
-            string script = TrackerClient.Fetch(server.Base + "/s", out err);
-            Check("setup", "serves the script under its token", script != null && script.Contains(server.Base) && script.Contains("/share-setup") && server.GotScript, err);
-            string bad = TrackerClient.Fetch(server.Base.Replace(server.Token, "wrongtoken12") + "/s", out err);
-            Check("setup", "nothing without the token", bad == null, err);
-            using (System.Net.WebClient w = new System.Net.WebClient())
-            {
-                byte[] got = w.DownloadData(server.Base + "/zip");
-                Check("setup", "serves the zip", got.Length == zip.Length && server.GotZip, got.Length + " of " + zip.Length);
-                w.DownloadData(server.Base + "/fail?" + Uri.EscapeDataString("Access denied: x"));
-                w.DownloadData(server.Base + "/done");
-            }
-            Check("setup", "hears back when it's done or failed", server.Done && server.Failed == "Access denied: x", server.Failed ?? "null");
-
-            // the script itself parses as PowerShell
-            string ps1 = Path.Combine(Path.GetTempPath(), "bbst-test-setup-" + server.Token + ".ps1");
-            File.WriteAllText(ps1, server.Script);
-            ProcessStartInfo si = new ProcessStartInfo("powershell.exe", "-NoProfile -Command \"$e=$null; [void][Management.Automation.Language.Parser]::ParseFile('" + ps1 + "', [ref]$null, [ref]$e); $e.Count\"")
-                { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true };
-            string parsed;
-            using (Process pr = Process.Start(si)) { parsed = pr.StandardOutput.ReadToEnd().Trim(); pr.WaitForExit(); }
-            File.Delete(ps1);   // made by this test
-            Check("setup", "the script is valid PowerShell", parsed == "0", parsed);
-        }
     }
 
     // Sharing: this PC's Overview served as JSON, read back as another machine's.

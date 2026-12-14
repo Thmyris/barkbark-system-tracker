@@ -40,9 +40,6 @@ namespace BarkBarkTracker
                     return;
                 }
                 MainForm.StartMinimized = Array.Exists(args, delegate(string a) { return string.Equals(a, Startup.Argument, StringComparison.OrdinalIgnoreCase); });
-                // set up from another PC: share over Tailscale and start with Windows, quietly
-                MainForm.ShareSetup = Array.Exists(args, delegate(string a) { return string.Equals(a, "/share-setup", StringComparison.OrdinalIgnoreCase); });
-                if (MainForm.ShareSetup) MainForm.StartMinimized = true;
                 Run();
             }
         }
