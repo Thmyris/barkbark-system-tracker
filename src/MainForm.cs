@@ -432,7 +432,7 @@ namespace BarkBarkTracker
             batteryCard = new Card { Key = "battery", Title = "Peripherals", Subtitle = "battery", Empty = "Looking for devices...", Group = GroupGraphics, Accent = Theme.Peripheral };
             diskCard = new Card { Key = "disk", Title = "Disks", Subtitle = "60 s at 100 ms", Empty = "Reading disks...", Big = "–", BigNote = "r+w", Group = GroupStorage, Accent = Theme.Disk };
             ioAppsCard = new Card { Key = "ioapps", Title = "I/O by app", Subtitle = "top 3 · files, disks, cache", Empty = "Starting...", Group = GroupStorage, Accent = Theme.Disk };
-            netCard = new Card { Key = "net", Title = "Network", Subtitle = "real adapters", Graph = netDown, Graph2 = netUp, GraphScale = 0, Big = "–", BigNote = "↓", Empty = "Reading adapters...", Group = GroupNetwork, Accent = Theme.Net, GraphColor = Theme.Read };
+            netCard = new Card { Key = "net", Title = "Network", Subtitle = "real adapters", Graph = netDown, Graph2 = netUp, GraphScale = 0, Big = "–", BigNote = "↓", Empty = "Reading adapters...", Group = GroupNetwork, Accent = Theme.Net, GraphColor = Theme.Read, GraphLabel = "↓", Graph2Label = "↑" };
             netAppsCard = new Card { Key = "netapps", Title = "Network by app", Subtitle = "top 3 · click: alerts", Empty = "Starting...", Group = GroupNetwork, Accent = Theme.Net };
             LayoutCards();
         }
@@ -634,7 +634,7 @@ namespace BarkBarkTracker
                 diskCard.Lines.Add(Line.Text(busy.ToArray()));
                 AddPattern(diskCard, " R", d.Read, a.Time, AppTimeline.IoRead);
                 AddPattern(diskCard, " W", d.Write, a.Time, AppTimeline.IoWrite);
-                diskCard.Lines.Add(Line.Strip(d.ReadTicks, d.WriteTicks));
+                diskCard.Lines.Add(Line.Strip(d.ReadTicks, d.WriteTicks));   // labels R / W
             }
             diskCard.Big = a.Disks.Count > 0 ? Rate(total) : "–";
             diskCard.Empty = "No disk answered.";
@@ -681,7 +681,9 @@ namespace BarkBarkTracker
                 netCard.Lines.Add(Line.Text(new Span("   since up ", S), new Span("↓ " + Fmt.Bytes(n.TotalDown) + "  ↑ " + Fmt.Bytes(n.TotalUp), T)));
                 AddPattern(netCard, " ↓", n.Down, a.Time, AppTimeline.Down);
                 AddPattern(netCard, " ↑", n.Up, a.Time, AppTimeline.Up);
-                netCard.Lines.Add(Line.Strip(n.DownTicks, n.UpTicks));
+                Line strip = Line.Strip(n.DownTicks, n.UpTicks);
+                strip.UpLabel = "↓"; strip.DownLabel = "↑";
+                netCard.Lines.Add(strip);
             }
         }
 
@@ -1691,7 +1693,7 @@ namespace BarkBarkTracker
             disks.Empty = "No disks.";
             cards.Add(disks);
 
-            Card net = new Card { Key = "m." + h.Peer.Name + ".net", Title = "Network", Subtitle = h.Peer.Name, Accent = Theme.Net, Group = group + 2, Graph = h.Down, Graph2 = h.Up, GraphScale = 0, GraphColor = Theme.Read, BigNote = "↓" };
+            Card net = new Card { Key = "m." + h.Peer.Name + ".net", Title = "Network", Subtitle = h.Peer.Name, Accent = Theme.Net, Group = group + 2, Graph = h.Down, Graph2 = h.Up, GraphScale = 0, GraphColor = Theme.Read, BigNote = "↓", GraphLabel = "↓", Graph2Label = "↑" };
             double down = 0;
             int shown = 0;
             foreach (RemoteNet n in s.Nets)

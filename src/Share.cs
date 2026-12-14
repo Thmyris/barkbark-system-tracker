@@ -44,6 +44,7 @@ namespace BarkBarkTracker
                 d["graph"] = Hist(c.Graph); d["graph2"] = Hist(c.Graph2); d["graphScale"] = c.GraphScale;
                 d["graph2Color"] = Hex(c.Graph2Color); d["graphColor"] = c.GraphColor.HasValue ? Hex(c.GraphColor.Value) : null;
                 d["empty"] = c.Empty; d["group"] = c.Group;
+                d["graphLabel"] = c.GraphLabel; d["graph2Label"] = c.Graph2Label; d["graphFormat"] = c.GraphFormat; d["graphTickS"] = c.GraphTickS;
                 List<object> facts = new List<object>();
                 foreach (Fact f in c.Facts) facts.Add(new Dictionary<string, object> { { "l", f.Label }, { "v", f.Value }, { "c", Hex(f.Color) } });
                 d["facts"] = facts;
@@ -62,7 +63,7 @@ namespace BarkBarkTracker
                         ld["s"] = spans;
                     }
                     else if (l.Bars != null) ld["bars"] = l.Bars;
-                    else { ld["up"] = l.Up; ld["down"] = l.Down; }
+                    else { ld["up"] = l.Up; ld["down"] = l.Down; ld["upLabel"] = l.UpLabel; ld["downLabel"] = l.DownLabel; ld["tickS"] = l.TickS; }
                     lines.Add(ld);
                 }
                 d["lines"] = lines;
@@ -111,6 +112,8 @@ namespace BarkBarkTracker
                     Graph2Color = Col(Get(d, "graph2Color"), Theme.Write), Empty = Str(d, "empty"), Group = (int)Num(Get(d, "group"), 0)
                 };
                 if (Get(d, "graphColor") != null) c.GraphColor = Col(Get(d, "graphColor"), Theme.Accent);
+                c.GraphLabel = Str(d, "graphLabel"); c.Graph2Label = Str(d, "graph2Label"); c.GraphFormat = Str(d, "graphFormat");
+                c.GraphTickS = Num(Get(d, "graphTickS"), 1);
                 object[] facts = Get(d, "facts") as object[];
                 if (facts != null)
                     foreach (Dictionary<string, object> f in facts) c.Facts.Add(new Fact(Str(f, "l"), Str(f, "v"), Col(Get(f, "c"), Theme.Text)));
@@ -135,7 +138,14 @@ namespace BarkBarkTracker
                             for (int i = 0; i < b.Length; i++) bars[i] = Num(b[i], 0);
                             c.Lines.Add(Line.Of(bars));
                         }
-                        else c.Lines.Add(Line.Strip(Longs(Get(l, "up")) ?? new long[0], Longs(Get(l, "down")) ?? new long[0]));
+                        else
+                        {
+                            Line strip = Line.Strip(Longs(Get(l, "up")), Longs(Get(l, "down")));
+                            if (Get(l, "upLabel") != null) strip.UpLabel = Str(l, "upLabel");
+                            if (Get(l, "downLabel") != null) strip.DownLabel = Str(l, "downLabel");
+                            strip.TickS = Num(Get(l, "tickS"), 0.1f);
+                            c.Lines.Add(strip);
+                        }
                     }
                 cards.Add(c);
             }

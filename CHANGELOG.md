@@ -6,6 +6,10 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.22)
 
+- **Point at a graph to see its details:** the value at that moment and how long ago; on the
+  disk and network strips, what was read and written in that 100 ms; on the per-core bars,
+  each core's load.
+
 - **Your other computers on Tailscale, as buttons at the top.** Linux machines are read over
   SSH with your own keys, nothing installed on them: CPU, cores, temperature, memory, disks
   with burst/batch patterns, free space, network, NVIDIA GPU. A machine it can't read says why.

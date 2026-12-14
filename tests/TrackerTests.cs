@@ -89,6 +89,7 @@ static class TrackerTests
             Step("bursts by app", TestWhoAndZoom);
             Step("machines", TestMachines);
             Step("share", TestShare);
+            Step("hover", TestHover);
             Step("pages", TestPages);
             Step("small window", TestSmallWindow);
             Step("updates", TestUpdates);
@@ -998,6 +999,57 @@ static class TrackerTests
         Check("machines", "stopping ends the ssh sessions", sshPids.Count > 0 && left == 0, sshPids.Count + " sessions, " + left + " left");
         Ui(delegate { form.SelectMachine(""); });
         Check("machines", "This PC brings back its own tabs", Ui(delegate { return form.Dash.Visible && !form.machinesPage.Visible; }), "");
+        Ui(delegate { form.Size = new Size(1180, 780); });
+    }
+
+    // Mousing over a graph, an activity strip or the per-core bars shows what is there.
+    static void TestHover()
+    {
+        Ui(delegate { form.Size = new Size(1920, 1040); form.SelectMachine(""); SelectTab(0); });
+        Thread.Sleep(2500);   // a few points in the graphs
+        // walk down the middle of each card, find the first graph, strip and bars
+        Dashboard.HoverInfo graph = null, strip = null, bars = null;
+        Point gp = Point.Empty, sp = Point.Empty;
+        Ui(delegate
+        {
+            foreach (Card c in form.Dash.Cards)
+            {
+                Rectangle r = form.Dash.BoxOf(c);
+                for (int y = r.Y; y < r.Bottom; y += 2)
+                {
+                    Point pt = new Point(r.Right - 30, y);   // graphs fill from the right
+                    Dashboard.HoverInfo h = form.Dash.HoverAt(pt);
+                    if (h == null) continue;
+                    string first = h.Lines[0].Text;
+                    if (graph == null && c.Key == "cpu" && first.StartsWith("CPU")) { graph = h; gp = pt; }
+                    else if (strip == null && c.Key == "disk" && first.StartsWith("R ")) { strip = h; sp = pt; }
+                    else if (bars == null && first.StartsWith("core #")) bars = h;
+                }
+            }
+        });
+        Func<Dashboard.HoverInfo, string> text = delegate(Dashboard.HoverInfo h) { if (h == null) return "none"; string r = ""; foreach (Span x in h.Lines) r += x.Text + " | "; return r; };
+        Check("hover", "a graph shows its value and when", graph != null && graph.Lines[0].Text.EndsWith("%") && graph.GuideX >= 0 &&
+              (graph.Lines[graph.Lines.Count - 1].Text.EndsWith("ago") || graph.Lines[graph.Lines.Count - 1].Text == "now"), text(graph));
+        Check("hover", "a disk strip shows reads and writes in that tick, and when", strip != null && strip.Lines.Count == 3 && strip.Lines[1].Text.StartsWith("W ") &&
+              strip.Lines[2].Text.StartsWith("100 ms"), text(strip));
+        Check("hover", "the per-core bars show the core and its load", bars != null && bars.Lines[0].Text.EndsWith("%"), text(bars));
+
+        // the readout follows the mouse: drawn on the next paint, gone when the mouse leaves
+        Stopwatch sw = Stopwatch.StartNew();
+        Ui(delegate { form.Dash.SetHover(gp); form.Dash.Update(); });
+        long ms = sw.ElapsedMilliseconds;
+        Ui(delegate { Picture("hover-graph"); });
+        Ui(delegate { form.Dash.SetHover(sp); form.Dash.Update(); });
+        Ui(delegate { Picture("hover-strip"); });
+        Check("hover", "the readout draws fast enough to follow the mouse", ms < 50, ms + " ms");
+        Ui(delegate { form.Dash.SetHover(null); });
+        Check("hover", "it goes away when the mouse leaves", Ui(delegate { return !form.Dash.HoverPoint.HasValue; }), "");
+
+        // and on a shared Overview read back from JSON
+        string m;
+        List<Card> back = CardJson.Read(form.OverviewJson(), out m);
+        Card net = back.Find(delegate(Card c) { return c.Key == "net"; });
+        Check("hover", "a shared Overview keeps the graph labels", net != null && net.GraphLabel == "↓" && net.Graph2Label == "↑", net == null ? "no net card" : net.GraphLabel + net.Graph2Label);
         Ui(delegate { form.Size = new Size(1180, 780); });
     }
 

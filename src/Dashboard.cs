@@ -9,6 +9,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.Windows.Forms;
 
 namespace BarkBarkTracker
@@ -70,6 +71,8 @@ namespace BarkBarkTracker
         public long[] Up, Down;   // strip: Up drawn above the middle (reads, downloads), Down below
         public float[] Bars;      // 0-100 each
         public string Tag;
+        public string UpLabel = "R", DownLabel = "W";   // strip: what the two halves are, for the hover readout
+        public float TickS = 0.1f;                      // strip: seconds per value
 
         public static Line Text(params Span[] spans) { return new Line { Spans = new List<Span>(spans) }; }
         public static Line Strip(long[] up, long[] down) { return new Line { Up = up, Down = down }; }
@@ -88,6 +91,9 @@ namespace BarkBarkTracker
         public float GraphScale = 100;         // 0: scale to the highest value shown
         public Color Graph2Color = Theme.Write;
         public Color? GraphColor;              // the main line; default: Accent
+        public string GraphLabel = "", Graph2Label = "";
+        public string GraphFormat = "";        // "%" or "rate"; "": rate when GraphScale is 0, else %   // hover readout: what the lines are (default: the title)
+        public float GraphTickS = 1;           // seconds per point
         public List<Fact> Facts = new List<Fact>();
         public List<Meter> Meters = new List<Meter>();
         public List<Line> Lines = new List<Line>();
@@ -229,6 +235,156 @@ namespace BarkBarkTracker
             Meter m = MeterAt(e.Location);
             Cursor want = m != null && m.Tag != null ? Cursors.Hand : Cursors.Default;
             if (Cursor != want) Cursor = want;
+            SetHover(e.Location);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            SetHover(null);
+        }
+
+        // ---- hover readout over graphs, activity strips and per-core bars ----
+
+        Point? hover;
+        Rectangle overlay;   // where the last readout was drawn
+
+        public Point? HoverPoint { get { return hover; } }
+
+        public void SetHover(Point? p)
+        {
+            Rectangle was = overlay;
+            hover = p;
+            HoverInfo h = p.HasValue ? HoverAt(p.Value) : null;
+            if (h == null && was.IsEmpty) return;
+            overlay = Rectangle.Empty;
+            if (!was.IsEmpty) Invalidate(was);
+            if (h != null) { Invalidate(h.Area); Invalidate(ReadoutBox(h)); }
+        }
+
+        public sealed class HoverInfo
+        {
+            public Rectangle Area;         // the graph, strip or bars
+            public int GuideX = -1;        // a vertical guide line here (graphs, strips)
+            public List<Span> Lines = new List<Span>();   // one readout line each
+            public Point At;
+        }
+
+        static string Ago(double s)
+        {
+            if (s < 0.05) return "now";
+            if (s < 10) return s.ToString("0.0", CultureInfo.InvariantCulture) + " s ago";
+            if (s < 120) return s.ToString("0", CultureInfo.InvariantCulture) + " s ago";
+            return Fmt.Span(TimeSpan.FromSeconds(s)) + " ago";
+        }
+
+        static string Value(Card c, float v)
+        {
+            if (float.IsNaN(v)) return "–";
+            string f = c.GraphFormat;
+            if (f == "" ) f = c.GraphScale <= 0 ? "rate" : "%";
+            return f == "rate" ? Fmt.Rate(v) : v.ToString(v < 10 ? "0.0" : "0", CultureInfo.InvariantCulture) + "%";
+        }
+
+        // What is under a point, or null.
+        public HoverInfo HoverAt(Point p)
+        {
+            for (int i = 0; i < cards.Count && i < boxes.Count; i++)
+            {
+                Rectangle r = boxes[i];
+                if (!r.Contains(p)) continue;
+                Card c = cards[i];
+                int x = r.X + Inset, w = r.Width - 2 * Inset;
+                HoverInfo h = new HoverInfo { At = p };
+                if (c.Graph != null)
+                {
+                    Rectangle gr = new Rectangle(x, r.Y + HeaderH + Z(4), w, GraphH);
+                    if (gr.Contains(p) && c.Graph.Count > 0)
+                    {
+                        float step = (float)gr.Width / (History.Length - 1);
+                        float x0 = gr.Right - (c.Graph.Count - 1) * step;
+                        int k = (int)Math.Round((p.X - x0) / step);
+                        if (k < 0) return null;   // left of the first point: no data yet
+                        k = Math.Min(c.Graph.Count - 1, k);
+                        h.Area = gr;
+                        h.GuideX = (int)Math.Round(x0 + k * step);
+                        string l1 = c.GraphLabel.Length > 0 ? c.GraphLabel : c.Title;
+                        h.Lines.Add(new Span(l1 + "  " + Value(c, c.Graph[k]), c.GraphColor ?? c.Accent, true));
+                        if (c.Graph2 != null && k < c.Graph2.Count)
+                            h.Lines.Add(new Span((c.Graph2Label.Length > 0 ? c.Graph2Label : "") + "  " + Value(c, c.Graph2[k]), c.Graph2Color, true));
+                        h.Lines.Add(new Span(Ago((c.Graph.Count - 1 - k) * c.GraphTickS), Theme.SubText));
+                        return h;
+                    }
+                }
+                int y = MetersTop(c, r) + c.Meters.Count * MeterH;
+                foreach (Line l in c.Lines)
+                {
+                    int lh = LineH(l);
+                    Rectangle lr = new Rectangle(x, y, w, lh);
+                    y += lh;
+                    if (!lr.Contains(p) || l.Spans != null) continue;
+                    h.Area = lr;
+                    if (l.Bars != null)
+                    {
+                        if (l.Bars.Length == 0) return null;
+                        int gap = Math.Max(1, Z(1));
+                        float bw = (lr.Width - gap * (l.Bars.Length - 1)) / (float)l.Bars.Length;
+                        int k = Math.Max(0, Math.Min(l.Bars.Length - 1, (int)((p.X - lr.X) / (bw + gap))));
+                        h.Lines.Add(new Span("core #" + k + "  " + l.Bars[k].ToString("0", CultureInfo.InvariantCulture) + "%", l.Bars[k] >= 90 ? Theme.Warn : Theme.Cpu, true));
+                        return h;
+                    }
+                    long[] a = l.Up ?? l.Down;
+                    if (a == null || a.Length == 0) return null;
+                    int px = Math.Max(0, Math.Min(lr.Width - 1, p.X - lr.X));
+                    int from = px * a.Length / lr.Width, to = Math.Max(from + 1, (px + 1) * a.Length / lr.Width);
+                    long up = 0, down = 0;
+                    for (int t = from; t < to && t < a.Length; t++)
+                    {
+                        if (l.Up != null && t < l.Up.Length && l.Up[t] > up) up = l.Up[t];
+                        if (l.Down != null && t < l.Down.Length && l.Down[t] > down) down = l.Down[t];
+                    }
+                    h.GuideX = p.X;
+                    string per = (l.TickS * 1000).ToString("0", CultureInfo.InvariantCulture) + " ms";
+                    if (l.Up != null) h.Lines.Add(new Span(l.UpLabel + "  " + Fmt.Bytes(up) + "  (" + Fmt.Rate(up / l.TickS) + ")", up > 0 ? Theme.Read : Theme.SubText, true));
+                    if (l.Down != null) h.Lines.Add(new Span(l.DownLabel + "  " + Fmt.Bytes(down) + "  (" + Fmt.Rate(down / l.TickS) + ")", down > 0 ? Theme.Write : Theme.SubText, true));
+                    h.Lines.Add(new Span(per + " · " + Ago((a.Length - 1 - from) * l.TickS), Theme.SubText));
+                    return h;
+                }
+                return null;
+            }
+            return null;
+        }
+
+        Rectangle ReadoutBox(HoverInfo h)
+        {
+            int pad = Z(6), lh = TextH, wMax = 0;
+            using (Graphics g = CreateGraphics())
+                foreach (Span s in h.Lines) wMax = Math.Max(wMax, TextRenderer.MeasureText(g, s.Text, s.Bold ? boldFont : textFont, Size.Empty, Plain).Width);
+            Size size = new Size(wMax + 2 * pad, h.Lines.Count * lh + 2 * pad);
+            int x = h.At.X + Z(14), y = h.At.Y + Z(16);
+            if (x + size.Width > ClientSize.Width) x = h.At.X - Z(10) - size.Width;
+            if (y + size.Height > ClientSize.Height) y = h.At.Y - Z(10) - size.Height;
+            return new Rectangle(Math.Max(0, x), Math.Max(0, y), size.Width, size.Height);
+        }
+
+        void DrawHover(Graphics g)
+        {
+            if (!hover.HasValue) return;
+            HoverInfo h = HoverAt(hover.Value);
+            if (h == null) { overlay = Rectangle.Empty; return; }
+            if (h.GuideX >= 0)
+                using (Pen p = new Pen(Color.FromArgb(160, Theme.Text)))
+                    g.DrawLine(p, h.GuideX, h.Area.Y, h.GuideX, h.Area.Bottom - 1);
+            Rectangle box = ReadoutBox(h);
+            using (SolidBrush b = new SolidBrush(Theme.Bar)) g.FillRectangle(b, box);
+            using (Pen p = new Pen(Theme.Line)) g.DrawRectangle(p, box.X, box.Y, box.Width - 1, box.Height - 1);
+            int y = box.Y + Z(6);
+            foreach (Span s in h.Lines)
+            {
+                TextRenderer.DrawText(g, s.Text, s.Bold ? boldFont : textFont, new Point(box.X + Z(6), y), s.Color, Plain);
+                y += TextH;
+            }
+            overlay = Rectangle.Union(box, h.Area);
         }
 
         // The groups in order, each a column when they all fit; otherwise whole groups go to the
@@ -379,6 +535,7 @@ namespace BarkBarkTracker
             g.Clear(BackColor);
             for (int i = 0; i < cards.Count && i < boxes.Count; i++)
                 if (boxes[i].IntersectsWith(e.ClipRectangle)) Draw(g, cards[i], boxes[i]);
+            DrawHover(g);
         }
 
         const TextFormatFlags Plain = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
