@@ -907,6 +907,8 @@ static class TrackerTests
             "@@G NVIDIA GeForce RTX 3060, 12, 2048, 12288, 45, 30.5",
             "@@F /dev/sda1 1000000 250000 750000 25% /",
             "@@F /dev/sda2 2000000 1900000 100000 95% /mnt/data files",
+            "@@C 600000 1200000",
+            "@@V 0x50000 400000000",
             "@@E"
         };
     }
@@ -929,9 +931,14 @@ static class TrackerTests
                  && n != null && n.Name == "eth0" && Math.Abs(n.DownBps - 1000000) < 1 && Math.Abs(n.UpBps - 500000) < 1
                  && s.CpuTemp.HasValue && Math.Abs(s.CpuTemp.Value - 51.54f) < 0.01 && s.Load == "0.52 0.40 0.31" && s.Running == 2 && s.Tasks == 345
                  && s.MemTotalKb == 8000000 && s.MemAvailKb == 6000000 && s.SwapTotalKb - s.SwapFreeKb == 100000
-                 && s.Filesystems.Count == 2 && s.Filesystems[1].Mount == "/mnt/data files" && s.Gpus.Count == 1 && s.Gpus[0].MemTotalMb == 12288;
+                 && s.Filesystems.Count == 2 && s.Filesystems[1].Mount == "/mnt/data files" && s.Gpus.Count == 1 && s.Gpus[0].MemTotalMb == 12288
+                 && s.CpuMhz == 600 && s.CpuMaxMhz == 1200 && s.Throttled == 0x50000 && s.GpuCoreMhz == 400;
+            got += " clock " + s.CpuMhz + "/" + s.CpuMaxMhz + " throttled " + s.Throttled + " vc " + s.GpuCoreMhz;
         }
-        Check("machines", "a Linux reading becomes CPU, memory, disks (whole disks only), network (real adapters only), temps, GPU, file systems", ok, got);
+        Check("machines", "a Linux reading becomes CPU, memory, disks (whole disks only), network (real adapters only), temps, GPU, file systems, clock, Pi power", ok, got);
+        Color pc;
+        Check("machines", "a Pi's power state reads plainly", MainForm.PiPower(0, out pc) == "ok" && MainForm.PiPower(0x50005, out pc) == "under-voltage" &&
+              MainForm.PiPower(0x50000, out pc) == "low voltage earlier" && MainForm.PiPower(0x20000, out pc) == "throttled earlier", "");
 
         string json = "{\"Self\":{\"HostName\":\"me\"},\"Peer\":{\"k1\":{\"HostName\":\"Box One\",\"DNSName\":\"box-one.tail1234.ts.net.\",\"OS\":\"linux\",\"Online\":true,\"TailscaleIPs\":[\"100.1.2.3\",\"fd7a::1\"]}," +
                       "\"k2\":{\"HostName\":\"Phone\",\"DNSName\":\"phone.tail1234.ts.net.\",\"OS\":\"android\",\"Online\":false,\"TailscaleIPs\":[\"100.1.2.4\"],\"LastSeen\":\"2026-12-13T10:00:00Z\"}}}";

@@ -1647,11 +1647,21 @@ namespace BarkBarkTracker
             Card sys = new Card { Key = "m." + h.Peer.Name, Title = h.Peer.Name, Accent = Theme.Cpu, Group = group, Graph = h.Cpu, BigNote = "load" };
             cards.Add(sys);
             if (s == null) { sys.Subtitle = h.Peer.Ip; sys.Graph = null; sys.Empty = MachineHint(h); return cards; }
-            sys.Subtitle = (h.System_.Length > 0 ? h.System_ + " · " : "") + s.Cores + " cores · up " + Fmt.Span(TimeSpan.FromSeconds(s.UptimeS));
+            string what = h.Model.Length > 0 ? h.Model : h.System_;
+            sys.Subtitle = (what.Length > 0 ? what + " · " : "") + s.Cores + " cores · up " + Fmt.Span(TimeSpan.FromSeconds(s.UptimeS));
             sys.Big = s.CpuPct.ToString("0.0", CultureInfo.InvariantCulture) + "%";
             if (h.Status.Length > 0) sys.Lines.Add(Line.Text(new Span(h.Status, Theme.Warn)));
             float? temp = s.CpuTemp ?? s.HottestTemp;
             sys.Facts.Add(new Fact("temp", temp.HasValue ? Fmt.Temp(temp) : "–", temp.HasValue ? Theme.TempColor(temp) : D));
+            if (s.CpuMhz.HasValue)
+                sys.Facts.Add(new Fact("clock", s.CpuMhz.Value.ToString("0", CultureInfo.InvariantCulture) +
+                                       (s.CpuMaxMhz.HasValue && s.CpuMaxMhz.Value > s.CpuMhz.Value + 1 ? " / " + s.CpuMaxMhz.Value.ToString("0", CultureInfo.InvariantCulture) : "") + " MHz", T));
+            if (s.Throttled.HasValue)
+            {
+                Color pc;
+                string power = PiPower(s.Throttled.Value, out pc);
+                sys.Facts.Add(new Fact("power", power, pc));
+            }
             sys.Facts.Add(new Fact("load", s.Load, T));
             sys.Facts.Add(new Fact("tasks", s.Running + " / " + s.Tasks, T));
             long usedKb = s.MemTotalKb - s.MemAvailKb;
@@ -1666,6 +1676,9 @@ namespace BarkBarkTracker
                 sys.Lines.Add(Line.Of(s.CorePct));
             }
             if (s.MemTotalKb > 0) sys.Meters.Add(new Meter("memory", (float)usedKb / s.MemTotalKb, ((float)usedKb / s.MemTotalKb * 100).ToString("0", CultureInfo.InvariantCulture) + "% used", Theme.Ram));
+            if (s.GpuCoreMhz.HasValue)
+                sys.Lines.Add(Line.Text(new Span("VideoCore GPU  ", Theme.Gpu, true), new Span(s.GpuCoreMhz.Value.ToString("0", CultureInfo.InvariantCulture) + " MHz", T, true),
+                                        new Span(h.GpuMem.Length > 0 ? "  ·  " + h.GpuMem.Replace("M", " MB") + " memory" : "", S)));
             foreach (RemoteGpu g in s.Gpus)
             {
                 sys.Lines.Add(Line.Text(new Span(g.Name + "  ", Theme.Gpu, true), new Span(g.Load.HasValue ? g.Load.Value.ToString("0") + "% " : "", T, true),
@@ -1711,6 +1724,18 @@ namespace BarkBarkTracker
             net.Empty = "No network adapters.";
             cards.Add(net);
             return cards;
+        }
+
+        // A Raspberry Pi's get_throttled bits: now (low 4) and since boot (16-19).
+        internal static string PiPower(int bits, out Color color)
+        {
+            if ((bits & 0x1) != 0) { color = Theme.Bad; return "under-voltage"; }
+            if ((bits & 0x4) != 0) { color = Theme.Bad; return "throttled"; }
+            if ((bits & 0xA) != 0) { color = Theme.Warn; return (bits & 0x8) != 0 ? "hot, slowed" : "clock capped"; }
+            if ((bits & 0x10000) != 0) { color = Theme.Warn; return "low voltage earlier"; }
+            if ((bits & 0xE0000) != 0) { color = Theme.Warn; return "throttled earlier"; }
+            color = Theme.Good;
+            return "ok";
         }
 
         static string MachineHint(RemoteHost h)

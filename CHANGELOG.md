@@ -6,6 +6,10 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.23)
 
+- **More on Raspberry Pis and other Linux machines:** the board's name, the CPU clock, and on a
+  Pi its power state (under-voltage or throttling, now or earlier) and its VideoCore GPU's clock
+  and memory.
+
 ## v0.23 (2026-12-14)
 
 - **Point at a graph to see its details:** the value at that moment and how long ago; on the

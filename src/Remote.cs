@@ -271,6 +271,9 @@ namespace BarkBarkTracker
         public List<RemoteNet> Nets = new List<RemoteNet>();
         public List<RemoteFs> Filesystems = new List<RemoteFs>();
         public List<RemoteGpu> Gpus = new List<RemoteGpu>();
+        public float? CpuMhz, CpuMaxMhz;    // cpufreq
+        public int? Throttled;              // Raspberry Pi: vcgencmd get_throttled bits
+        public float? GpuCoreMhz;           // Raspberry Pi: VideoCore clock
     }
 
     // Turns frames of the remote script's output into samples. Keeps the last counters and 2 min of
@@ -365,6 +368,19 @@ namespace BarkBarkTracker
                             if (g.Length >= 6)
                                 s.Gpus.Add(new RemoteGpu { Name = g[0].Trim(), Load = F(g[1]), MemUsedMb = F(g[2]), MemTotalMb = F(g[3]), Temp = F(g[4]), Power = F(g[5]) });
                         }
+                        break;
+                    case "@@C":   // cpufreq, kHz: current, max
+                        if (f.Length > 1 && F(f[1]).HasValue) s.CpuMhz = F(f[1]) / 1000f;
+                        if (f.Length > 2 && F(f[2]).HasValue) s.CpuMaxMhz = F(f[2]) / 1000f;
+                        break;
+                    case "@@V":   // Raspberry Pi: throttled bits (0x...), VideoCore clock (Hz)
+                        if (f.Length > 1)
+                        {
+                            int bits;
+                            string hex = f[1].StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? f[1].Substring(2) : f[1];
+                            if (int.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out bits)) s.Throttled = bits;
+                        }
+                        if (f.Length > 2 && F(f[2]).HasValue && F(f[2]).Value > 0) s.GpuCoreMhz = F(f[2]) / 1000000f;
                         break;
                     case "@@M":
                         if (f.Length >= 5 && Array.IndexOf(f[4].Split(','), "ro") >= 0) readOnly.Add(f[2].Replace("\\040", " "));
@@ -465,6 +481,8 @@ namespace BarkBarkTracker
         public string Target;            // user@host or ~/.ssh/config name
         public string Status = "";       // when there is no data: why
         public string System_ = "";      // "Linux aarch64"
+        public string Model = "";        // "Raspberry Pi 3 Model B Rev 1.2", when the board says
+        public string GpuMem = "";       // Raspberry Pi: memory given to the GPU, "76M"
         public RemoteSample Last;
         public readonly History Cpu = new History(), Down = new History(), Up = new History();
         public event Action<RemoteHost> Updated;
@@ -480,6 +498,8 @@ namespace BarkBarkTracker
         // The loop run on the machine: plain sh, works with busybox. "@@x" marks each kind of line.
         public const string Script =
             "uname -sm | sed 's/^/@@S /'\n" +
+            "[ -r /proc/device-tree/model ] && echo \"@@P $(tr -d '\\000' < /proc/device-tree/model)\"\n" +
+            "command -v vcgencmd >/dev/null 2>&1 && echo \"@@Q $(vcgencmd get_mem gpu 2>/dev/null | cut -d= -f2)\"\n" +
             "while :; do\n" +
             "echo \"@@T $(cut -d' ' -f1 /proc/uptime)\"\n" +
             "grep '^cpu' /proc/stat\n" +
@@ -491,6 +511,8 @@ namespace BarkBarkTracker
             "for h in /sys/class/hwmon/hwmon*; do n=$(cat $h/name 2>/dev/null); for t in $h/temp*_input; do [ -r $t ] && echo \"@@H $n $(cat $t 2>/dev/null)\"; done; done\n" +
             "command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null | sed 's/^/@@G /'\n" +
             "df -kP 2>/dev/null | grep '^/dev/' | sed 's/^/@@F /'\n" +
+            "c=/sys/devices/system/cpu/cpu0/cpufreq; [ -r $c/scaling_cur_freq ] && echo \"@@C $(cat $c/scaling_cur_freq) $(cat $c/cpuinfo_max_freq 2>/dev/null)\"\n" +
+            "command -v vcgencmd >/dev/null 2>&1 && echo \"@@V $(vcgencmd get_throttled 2>/dev/null | cut -d= -f2) $(vcgencmd measure_clock core 2>/dev/null | cut -d= -f2)\"\n" +
             "grep '^/dev/' /proc/mounts | sed 's/^/@@M /'\n" +
             "echo @@E\n" +
             "sleep 1\n" +
@@ -560,6 +582,8 @@ namespace BarkBarkTracker
                 while ((line = p.StandardOutput.ReadLine()) != null && !stopping)
                 {
                     if (line.StartsWith("@@S ", StringComparison.Ordinal)) { System_ = line.Substring(4).Trim(); continue; }
+                    if (line.StartsWith("@@P ", StringComparison.Ordinal)) { Model = line.Substring(4).Trim(); continue; }
+                    if (line.StartsWith("@@Q ", StringComparison.Ordinal)) { GpuMem = line.Substring(4).Trim(); continue; }
                     if (line.StartsWith("@@T", StringComparison.Ordinal)) frame.Clear();
                     frame.Add(line);
                     if (line != "@@E") continue;
