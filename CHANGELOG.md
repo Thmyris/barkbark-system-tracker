@@ -10,7 +10,7 @@ app's update box shows as "What's new").
   disk and network strips, what was read and written in that 100 ms; on the per-core bars,
   each core's load.
 
-- **Your other computers on Tailscale, as buttons at the top.** Linux machines are read over
+- **Your other computers on Tailscale, as buttons in the header.** Linux machines are read over
   SSH with your own keys, nothing installed on them: CPU, cores, temperature, memory, disks
   with burst/batch patterns, free space, network, NVIDIA GPU. A machine it can't read says why.
 - **Share over Tailscale (Options):** your other PCs running the tracker show their whole

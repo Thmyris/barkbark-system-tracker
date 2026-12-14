@@ -68,7 +68,10 @@ namespace BarkBarkTracker
             header = new Header(this) { Dock = DockStyle.Top, Height = Theme.Px(64) };
             tabs = new TabBar { Dock = DockStyle.Top, Height = Theme.Px(40) };
             tabs.Items.AddRange(new[] { "Overview", "Sensors", "Devices", "Apps", "Startup", "Log" });
-            machineBar = new MachineBar { Dock = DockStyle.Top, Height = Theme.Px(MachineBar.BaseHeight), Visible = false };
+            // the machine buttons sit in the header, between the title and the admin state
+            machineBar = new MachineBar { Height = Theme.Px(MachineBar.BaseHeight), Visible = false, Underline = false };
+            header.Controls.Add(machineBar);
+            header.Machines = machineBar;
             machineBar.Picked += SelectMachine;
 
             Dash = new Dashboard { Location = Point.Empty };
@@ -109,7 +112,6 @@ namespace BarkBarkTracker
             foreach (Control p in pages) { p.Visible = false; Controls.Add(p); }
             Controls.Add(machinesPage);
             Controls.Add(tabs);
-            Controls.Add(machineBar);
             Controls.Add(header);
             tabs.Changed += ShowPage;
             string tab = Settings.Get("tab");
@@ -326,8 +328,8 @@ namespace BarkBarkTracker
             if (w <= 0 || h <= 0) return;
             if (overviewPage.VerticalScroll.Visible) w += SystemInformation.VerticalScrollBarWidth;   // it goes away once it fits
             // the header and tabs grow with the zoom as well: fit them all in the window
-            h += header.Height + tabs.Height + (machineBar.Visible ? machineBar.Height : 0);
-            float z = Dash.FitZoom(w, h, Theme.Scale * (Header.BaseHeight + TabBar.BaseHeight + (machineBar.Visible ? MachineBar.BaseHeight : 0)));
+            h += header.Height + tabs.Height;
+            float z = Dash.FitZoom(w, h, Theme.Scale * (Header.BaseHeight + TabBar.BaseHeight));
             if (force || z < Dash.Zoom - 0.001f || z > Dash.Zoom * 1.06f) Dash.Zoom = z;
         }
 
@@ -1489,7 +1491,7 @@ namespace BarkBarkTracker
             items.AddRange(withData); items.AddRange(online); items.AddRange(offline);
             machineBar.SetItems(items, SelectedMachine);
             bool show = items.Count > 1;
-            if (machineBar.Visible != show) { machineBar.Visible = show; FitDashboard(); }
+            if (machineBar.Visible != show) { machineBar.Visible = show; header.Invalidate(); }
         }
 
         // Shows a machine ("" = this PC, with its tabs).
@@ -1746,6 +1748,7 @@ namespace BarkBarkTracker
                 }
             }
             public long ReadMs;
+            internal MachineBar Machines;   // placed in the free space between the title and the admin state
             // the menu buttons at the right, left to right
             readonly string[] labels = { "Options ▾", "Help ▾" };
             readonly Rectangle[] boxes = new Rectangle[2];
@@ -1793,6 +1796,15 @@ namespace BarkBarkTracker
                 string tracking = "Tracking " + Fmt.Span(DateTime.Now - form.started) + (ReadMs > 0 ? "  ·  read in " + ReadMs + " ms" : "");
                 Size ts = TextRenderer.MeasureText(g, tracking, small);
                 TextRenderer.DrawText(g, tracking, small, new Point(left - ts.Width, Z(36)), Theme.Dim, TextFormatFlags.NoPrefix);
+                if (Machines != null)
+                {
+                    int from = pad + Math.Max(TextRenderer.MeasureText(g, up, small).Width,
+                                              TextRenderer.MeasureText(g, App.IsDebug ? App.Name + "  DEBUG" : App.Name, title).Width
+                                              + (App.IsDebug ? TextRenderer.MeasureText(g, App.Build, small).Width + Z(6) : 0)) + Z(24);
+                    int to = Math.Min(sx - Z(14), left - ts.Width) - Z(24);
+                    Rectangle want = new Rectangle(from, (Height - Machines.Height) / 2, Math.Max(0, to - from), Machines.Height);
+                    if (Machines.Bounds != want) Machines.Bounds = want;
+                }
                 using (Pen p = new Pen(Theme.Line)) g.DrawLine(p, 0, Height - 1, Width, Height - 1);
             }
 
@@ -2241,6 +2253,7 @@ namespace BarkBarkTracker
         }
 
         public string Selected { get { return selected; } set { selected = value ?? ""; Invalidate(); } }
+        public bool Underline = true;
 
         public void SetItems(List<Item> list, string sel) { items = list; selected = sel ?? ""; Invalidate(); }
 
@@ -2255,6 +2268,14 @@ namespace BarkBarkTracker
                 Item it = items[i];
                 Size s = TextRenderer.MeasureText(g, it.Label, font);
                 Rectangle r = new Rectangle(x, Z(4), s.Width + dot + Z(26), Height - Z(8));
+                // no room for the rest: say how many are left out (the selected one always shows)
+                string more = "+" + (items.Count - i);
+                int moreW = i < items.Count - 1 ? TextRenderer.MeasureText(g, more, font).Width + Z(8) : 0;
+                if (r.Right + moreW > Width && it.Name != selected)
+                {
+                    TextRenderer.DrawText(g, more, font, new Rectangle(x, r.Y, Width - x, r.Height), Theme.Dim, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                    break;
+                }
                 boxes.Add(r);
                 bool sel = it.Name == selected;
                 if (sel || i == hot) using (SolidBrush b = new SolidBrush(sel ? Theme.Card : Theme.CardHover)) g.FillRectangle(b, r);
@@ -2266,7 +2287,7 @@ namespace BarkBarkTracker
                 TextRenderer.DrawText(g, it.Label, font, tr, sel ? Theme.Text : it.Dim ? Theme.Dim : Theme.SubText, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                 x = r.Right + Z(6);
             }
-            using (Pen p = new Pen(Theme.Line)) g.DrawLine(p, 0, Height - 1, Width, Height - 1);
+            if (Underline) using (Pen p = new Pen(Theme.Line)) g.DrawLine(p, 0, Height - 1, Width, Height - 1);
         }
 
         int HitTest(Point p) { for (int i = 0; i < boxes.Count; i++) if (boxes[i].Contains(p)) return i; return -1; }
