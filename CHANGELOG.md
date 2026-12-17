@@ -6,6 +6,14 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.23)
 
+- **Minimize to tray & live stat tray icons:** minimizing hides the tracker to the system tray
+  (toggleable in Options or the tray menu). Right-click the tray icon to see live stats, manage
+  network alerts, and turn on individual tray icons for CPU/GPU temperatures (°C), CPU/GPU/RAM/VRAM
+  usage graphs or numbers, network traffic graphs/rates, and a network alert badge.
+- **Internet health watchdog** (Options menu): checks YouTube, X and Netflix video CDNs every 15 minutes
+  while you're away, compares them against Cloudflare and Google to tell site throttling apart
+  from international transit slowdowns, and pops up an error box if one is throttled, blocked or
+  dropping connections.
 - **Containers apart from devices:** Tailscale-tagged machines (like Docker containers) sit in
   their own "containers" group in the header, and their cards say which PC they run on.
 - **The header never hides the machine you picked:** buttons that don't fit go behind "+N",

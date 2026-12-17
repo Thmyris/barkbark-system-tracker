@@ -83,6 +83,8 @@ static class TrackerTests
             Step("device events", TestDeviceEvents);
             Step("logitech", TestLogitech);
             Step("apps", TestApps);
+            Step("internet watchdog", TestInternetWatchdog);
+            Step("tray icons", TestTrayIcons);
             Step("startup apps", TestStartupApps);
             Step("activity", TestActivity);
             Step("debug copy", TestDebugBuildWatch);
@@ -1285,6 +1287,224 @@ static class TrackerTests
             }
             b.Save(Path.Combine(outDir, name + ".png"), System.Drawing.Imaging.ImageFormat.Png);
         }
+    }
+
+    static void TestInternetWatchdog()
+    {
+        // 32-bit GetTickCount wraparound
+        double idle = Native.ComputeIdleSeconds(0x00000100u, 0xFFFFFF00u);
+        Check("internet watchdog", "idle seconds handles 32-bit tick wraparound", Math.Abs(idle - 0.512) < 0.005, idle.ToString(CultureInfo.InvariantCulture));
+
+        InternetWatchdog w = new InternetWatchdog();
+        DateTime t0 = new DateTime(2026, 12, 17, 12, 0, 0);
+        Check("internet watchdog", "skips when user is active", !w.ShouldRunNow(t0, 60), "");
+        Check("internet watchdog", "runs when idle >= afk minutes", w.ShouldRunNow(t0, 300), "");
+        w.LastRunTime = t0;
+        Check("internet watchdog", "respects interval between runs", !w.ShouldRunNow(t0.AddMinutes(10), 600) && w.ShouldRunNow(t0.AddMinutes(15), 600), "");
+
+        // Healthy run -> no alerts
+        WatchdogRun healthy = MakeWatchdogRun(500, 220, 280, 240, 160, 20000000, 1.0);
+        Check("internet watchdog", "healthy run raises no alerts", w.Evaluate(healthy).Count == 0, "");
+
+        // Offline baseline -> no false throttle alert
+        WatchdogRun offline = MakeWatchdogRun(0, 0, 0, 0, 0, 0, 0);
+        offline.Baseline.Ok = false;
+        Check("internet watchdog", "offline baseline raises no selective throttle alert", w.Evaluate(offline).Count == 0, "");
+
+        // Tiny 1.66 MB clip finishing in 0.6s -> suppressed as insufficient sample (not throttling)
+        WatchdogRun tinyClip = MakeWatchdogRun(400, 200, 250, 230, 22.1, 1660000, 0.6);
+        Check("internet watchdog", "tiny 1.66 MB clip does not trigger false throttle alert", w.Evaluate(tinyClip).Count == 0, "");
+
+        // Genuine site-specific throttling (20 MB sustained)
+        WatchdogRun siteSlow = MakeWatchdogRun(400, 200, 250, 15.0, 180, 20000000, 7.0);
+        List<InternetAlert> aSite = w.Evaluate(siteSlow);
+        Check("internet watchdog", "site-specific throttling detected", aSite.Count == 1 && aSite[0].Target == "x" && aSite[0].Kind == "throttled" && aSite[0].Scope == "site_specific",
+              aSite.Count > 0 ? aSite[0].Summary : "none");
+
+        // International transit collapse (intl control also tanked; remote Netflix OCA with 50ms RTT)
+        WatchdogRun intlCollapse = MakeWatchdogRun(340, 7.5, 196, 14.6, 24.0, 20000000, 7.0);
+        intlCollapse.Targets["netflix"].Syn.RttAvgMs = 50.0;
+        List<InternetAlert> aIntl = w.Evaluate(intlCollapse);
+        Check("internet watchdog", "international transit collapse classified as intl_transit",
+              aIntl.Count == 2 && aIntl[0].Scope == "intl_transit" && aIntl[1].Scope == "intl_transit", aIntl.Count + " alerts");
+
+        // Blocked + SYN loss
+        WatchdogRun blkSyn = MakeWatchdogRun(400, 200, 250, 220, 150, 20000000, 1.5);
+        blkSyn.Targets["netflix"].Ok = false;
+        blkSyn.Targets["netflix"].Error = "RST";
+        blkSyn.Targets["x"].Syn.SynDropPct = 30.0;
+        List<InternetAlert> aBlk = w.Evaluate(blkSyn);
+        Check("internet watchdog", "blocked and SYN loss alerts detected",
+              aBlk.Count == 2 && aBlk.Exists(delegate(InternetAlert a) { return a.Target == "netflix" && a.Kind == "blocked"; }) &&
+              aBlk.Exists(delegate(InternetAlert a) { return a.Target == "x" && a.Kind == "syn_loss"; }), aBlk.Count + " alerts");
+
+        // Cooldown deduplication
+        List<InternetAlert> f1 = w.FilterCooldown(aSite, t0);
+        List<InternetAlert> f2 = w.FilterCooldown(aSite, t0.AddMinutes(30));
+        List<InternetAlert> f3 = w.FilterCooldown(aSite, t0.AddMinutes(61));
+        Check("internet watchdog", "cooldown suppresses duplicate alerts for 60 min", f1.Count == 1 && f2.Count == 0 && f3.Count == 1,
+              f1.Count + "/" + f2.Count + "/" + f3.Count);
+
+        // Settings save/load roundtrip under Turkish culture
+        CultureInfo prevCulture = Thread.CurrentThread.CurrentCulture;
+        try
+        {
+            Thread.CurrentThread.CurrentCulture = new CultureInfo("tr-TR");
+            w.Enabled = true; w.IntervalMinutes = 20; w.AfkMinutes = 7;
+            w.YouTube.MinMbps = 55.5; w.X.Enabled = false; w.Netflix.MinMbps = 45;
+            w.Save();
+            InternetWatchdog back = new InternetWatchdog();
+            back.Load();
+            Check("internet watchdog", "settings roundtrip under tr-TR culture",
+                  back.Enabled && back.IntervalMinutes == 20 && back.AfkMinutes == 7 &&
+                  Math.Abs(back.YouTube.MinMbps - 55.5) < 0.1 && !back.X.Enabled && Math.Abs(back.Netflix.MinMbps - 45) < 0.1,
+                  back.Summary());
+        }
+        finally { Thread.CurrentThread.CurrentCulture = prevCulture; }
+
+        // Hidden dialog & MainForm wiring (no real MessageBoxW or network calls)
+        List<InternetAlertBatch> popped = new List<InternetAlertBatch>();
+        Action<InternetAlertBatch> prevPop = MainForm.ShowInternetAlert;
+        Func<InternetWatchdogDialog, IWin32Window, DialogResult> prevDlg = MainForm.ShowInternetWatchdogDialog;
+        try
+        {
+            MainForm.ShowInternetAlert = delegate(InternetAlertBatch b) { lock (popped) popped.Add(b); };
+            MainForm.ShowInternetWatchdogDialog = delegate(InternetWatchdogDialog d, IWin32Window owner)
+            {
+                d.Interval.Value = 15;
+                d.Afk.Value = 5;
+                d.XOn.Checked = true;
+                d.YtMin.Value = 50;
+                d.StartPosition = FormStartPosition.Manual;
+                d.Location = form.Location;
+                d.Opacity = 0;
+                d.Show(owner);
+                d.Refresh();
+                using (Bitmap b = new Bitmap(d.Width, d.Height)) { d.DrawToBitmap(b, new Rectangle(Point.Empty, d.Size)); b.Save(Path.Combine(outDir, "internet-watchdog-dialog.png")); }
+                d.Hide();
+                return DialogResult.OK;
+            };
+            Ui(delegate { form.EditInternetWatchdog(); });
+            Check("internet watchdog", "dialog updates MainForm.Watchdog",
+                  Ui(delegate { return form.Watchdog.IntervalMinutes == 15 && form.Watchdog.AfkMinutes == 5 && form.Watchdog.X.Enabled; }), "");
+
+            WatchdogRun alertRun = MakeWatchdogRun(400, 200, 250, 12.0, 180, 20000000, 6.0);
+            alertRun.Alerts = form.Watchdog.Evaluate(alertRun);
+            Ui(delegate { form.OnWatchdogRun(alertRun, true); });
+            Check("internet watchdog", "OnWatchdogRun triggers alert hook with error text",
+                  popped.Count == 1 && popped[0].Text.Contains("X throttled at 12.0 Mbps"), popped.Count + " popups");
+        }
+        finally
+        {
+            MainForm.ShowInternetAlert = prevPop;
+            MainForm.ShowInternetWatchdogDialog = prevDlg;
+        }
+    }
+
+    static WatchdogRun MakeWatchdogRun(double cf, double intl, double yt, double x, double ph, long bytes, double wall)
+    {
+        WatchdogRun r = new WatchdogRun
+        {
+            Timestamp = new DateTime(2026, 12, 17, 12, 0, 0),
+            Baseline = new ProbeResult { Ok = cf > 0, Mbps = cf, Bytes = 50000000, WallSeconds = 1.0, Syn = new SynProbeResult { SynDropPct = 0 } },
+            IntlControl = new ProbeResult { Ok = intl > 0, Mbps = intl, Bytes = 32000000, WallSeconds = 1.5, Syn = new SynProbeResult { SynDropPct = 0 } }
+        };
+        r.Targets["youtube"] = new ProbeResult { Ok = yt > 0, Mbps = yt, Bytes = bytes, WallSeconds = wall, Syn = new SynProbeResult { SynDropPct = 0 } };
+        r.Targets["x"] = new ProbeResult { Ok = x > 0, Mbps = x, Bytes = bytes, WallSeconds = wall, Syn = new SynProbeResult { SynDropPct = 0 } };
+        r.Targets["netflix"] = new ProbeResult { Ok = ph > 0, Mbps = ph, Bytes = bytes, WallSeconds = wall, Syn = new SynProbeResult { SynDropPct = 0 } };
+        return r;
+    }
+
+    static void TestTrayIcons()
+    {
+        // 1. Default state: minimize to tray enabled, AppIcon active, settings persisted
+        bool minOn = Ui(delegate { return form.Tray != null && form.Tray.MinimizeToTray && form.Tray.IsEnabled(TrayStat.AppIcon); });
+        Check("tray", "minimize to tray enabled and app icon active by default", minOn, "");
+
+        // 2. Minimize hides to tray, Restore brings it back without taking focus
+        bool hidAndRestored = Ui(delegate
+        {
+            form.HideToTray();
+            bool hidden = form.InTray && !form.Visible;
+            form.RestoreFromTray();
+            bool restored = !form.InTray && form.Visible;
+            return hidden && restored;
+        });
+        Check("tray", "HideToTray hides window and RestoreFromTray brings it back", hidAndRestored, "");
+
+        // 3. Toggle stat icons on/off: temps, usage, RAM/VRAM graph & text, network graph & alerts
+        bool toggledOk = Ui(delegate
+        {
+            TrayManager tm = form.Tray;
+            tm.SetEnabled(TrayStat.CpuTemp, true);
+            tm.SetEnabled(TrayStat.GpuTemp, true);
+            tm.SetEnabled(TrayStat.RamGraph, true);
+            tm.SetEnabled(TrayStat.VramGraph, true);
+            tm.SetEnabled(TrayStat.NetGraph, true);
+            tm.SetEnabled(TrayStat.NetAlerts, true);
+            bool allOn = tm.ActiveIconCount == 7 && Settings.Get("tray.icons").Contains("cputemp") && Settings.Get("tray.icons").Contains("vramgraph");
+            // Turning off AppIcon keeps the stat icons; turning off everything falls back to AppIcon.
+            foreach (TrayStatDef def in TrayManager.AllDefs) tm.SetEnabled(def.Stat, false);
+            bool fallback = tm.ActiveIconCount == 1 && tm.IsEnabled(TrayStat.AppIcon);
+            return allOn && fallback;
+        });
+        Check("tray", "toggling stat icons persists and falls back to AppIcon when all off", toggledOk, "");
+
+        // 4. Snapshot + network feed renders non-blank bitmaps for every stat icon and <= 63 char tooltips
+        string renderErr = Ui(delegate
+        {
+            TrayManager tm = form.Tray;
+            tm.ClearAlerts();
+            Snapshot snap = new Snapshot
+            {
+                CpuLoad = 37f, CpuTemp = 61f, RamUsedGb = 14.5f, RamTotalGb = 32f,
+                Gpus = new List<GpuFigures> { new GpuFigures { Name = "RTX", Discrete = true, Load = 58f, Temp = 72f, HotSpot = 83f, VramUsedMb = 4096f, VramTotalMb = 12288f } }
+            };
+            tm.UpdateSnapshot(snap);
+            tm.UpdateNetwork(4.5 * 1024 * 1024, 220 * 1024);
+            tm.RecordAlert("Bandwidth", "chrome.exe ↓ 18.2 MB/s");
+            tm.RefreshMenuBeforeOpen();
+
+            foreach (TrayStatDef def in TrayManager.AllDefs)
+            {
+                string tip = TrayManager.ClipTip(tm.TooltipFor(def.Stat));
+                if (tip.Length == 0 || tip.Length > 63) return "bad tip for " + def.Key + ": " + tip.Length;
+                if (def.Stat == TrayStat.AppIcon) continue;
+                using (Bitmap bmp = tm.RenderStatBitmap(def.Stat, 16))
+                {
+                    int nonBg = 0;
+                    int bg = Color.FromArgb(255, 0x10, 0x11, 0x13).ToArgb();
+                    int border = Color.FromArgb(255, 0x2A, 0x2C, 0x31).ToArgb();
+                    for (int y = 1; y < 15; y++)
+                        for (int x = 1; x < 15; x++)
+                        {
+                            int c = bmp.GetPixel(x, y).ToArgb();
+                            if (c != bg && c != border) nonBg++;
+                        }
+                    if (nonBg == 0) return "blank bitmap for " + def.Key;
+                }
+            }
+            if (tm.UnreadAlertCount != 1) return "expected 1 unread alert";
+            if (!tm.SummaryCpuGpuItem.Text.Contains("61 °C") || !tm.SummaryCpuGpuItem.Text.Contains("72 °C"))
+                return "unexpected summary: " + tm.SummaryCpuGpuItem.Text;
+            if (!tm.SummaryMemNetItem.Text.Contains("RAM") || !tm.SummaryMemNetItem.Text.Contains("VRAM"))
+                return "unexpected mem/net summary: " + tm.SummaryMemNetItem.Text;
+            tm.ClearAlerts();
+            if (tm.UnreadAlertCount != 0) return "ClearAlerts did not reset count";
+            return "";
+        });
+        Check("tray", "all stat icons render pixels, tooltips <= 63 chars, menu summary & alerts work", renderErr == "", renderErr);
+
+        // 5. Latency budget: rendering 14 icons at 16x16 stays well under 100 ms
+        long renderMs = Ui(delegate
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            foreach (TrayStatDef def in TrayManager.AllDefs)
+                if (def.Stat != TrayStat.AppIcon)
+                    using (Bitmap b = form.Tray.RenderStatBitmap(def.Stat, 16)) { }
+            return sw.ElapsedMilliseconds;
+        });
+        Check("tray", "rendering all stat icons completes within 100 ms", renderMs < 100, renderMs + " ms");
     }
 
     static void Step(string name, Action test)

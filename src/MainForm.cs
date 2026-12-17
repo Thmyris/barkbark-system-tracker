@@ -47,9 +47,14 @@ namespace BarkBarkTracker
         internal readonly Dashboard Dash;
         internal readonly DataGridView SensorGrid, DeviceGrid, AppGrid, StartupGrid, LogGrid;
         readonly Control[] pages;
-        readonly Timer deviceTimer = new Timer(), logiTimer = new Timer(), devChangeTimer = new Timer(), clockTimer = new Timer(), updateTimer = new Timer();
+        readonly Timer deviceTimer = new Timer(), logiTimer = new Timer(), devChangeTimer = new Timer(), clockTimer = new Timer(), updateTimer = new Timer(), watchdogTimer = new Timer();
         readonly ContextMenuStrip helpMenu = new ContextMenuStrip(), optionsMenu = new ContextMenuStrip();
         ToolStripMenuItem updateItem;
+        internal ToolStripMenuItem MinimizeToTrayItem;
+        internal TrayManager Tray;
+        internal bool InTray;
+        FormWindowState lastNormalState = FormWindowState.Normal;
+        bool startHiddenInTray;
 
         public MainForm()
         {
@@ -63,7 +68,19 @@ namespace BarkBarkTracker
             MinimumSize = new Size(Theme.Px(760), Theme.Px(520));
             StartPosition = FormStartPosition.Manual;
             RestoreBounds_();
-            if (StartMinimized) WindowState = FormWindowState.Minimized;
+            lastNormalState = WindowState == FormWindowState.Maximized ? FormWindowState.Maximized : FormWindowState.Normal;
+            if (StartMinimized)
+            {
+                if (Settings.Get("tray.minimize") != "off")
+                {
+                    startHiddenInTray = true;
+                    InTray = true;
+                    ShowInTaskbar = false;
+                    if (!TestMode) Opacity = 0;
+                    WindowState = FormWindowState.Minimized;
+                }
+                else WindowState = FormWindowState.Minimized;
+            }
 
             header = new Header(this) { Dock = DockStyle.Top, Height = Theme.Px(64) };
             tabs = new TabBar { Dock = DockStyle.Top, Height = Theme.Px(40) };
@@ -120,6 +137,7 @@ namespace BarkBarkTracker
             ShowPage();
 
             BuildMenus();
+            BuildTray();
             BuildOverview();
             if (!TestMode) StartMachines();
             if (!TestMode && ShareOn) SetShare(true, false);
@@ -149,6 +167,11 @@ namespace BarkBarkTracker
             base.OnShown(e);
             if (ShowQuietly && ShowBehind != IntPtr.Zero)   // back where the old copy was in the window stack
                 SetWindowPos(Handle, ShowBehind, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);   // no size, no move, no activate
+            if (startHiddenInTray && !TestMode)
+            {
+                startHiddenInTray = false;
+                Hide();
+            }
             sensors = new Sensors();
             sensors.Updated += delegate(Snapshot s) { Post(delegate { OnSnapshot(s); }); };
             sensors.Failed += delegate(Exception ex) { Post(delegate { AddLog("Error", "Sensors could not start", ex.Message); }); };
@@ -166,6 +189,9 @@ namespace BarkBarkTracker
                 updateTimer.Interval = 15 * 1000;   // the first look a little after starting, then hourly
                 updateTimer.Tick += delegate { updateTimer.Interval = 60 * 60 * 1000; AutoCheckForUpdate(); };
                 updateTimer.Start();
+                watchdogTimer.Interval = 60 * 1000;   // checks every minute whether we're AFK & due
+                watchdogTimer.Tick += delegate { RunWatchdogAsync(false); };
+                watchdogTimer.Start();
             }
         }
 
@@ -186,13 +212,54 @@ namespace BarkBarkTracker
             deviceTimer.Stop();
             clockTimer.Stop();
             updateTimer.Stop();
+            watchdogTimer.Stop();
             if (sensors != null) sensors.Dispose();
             if (processMonitor != null) processMonitor.Dispose();   // stops the network session
             if (activity != null) activity.Dispose();
             foreach (RemoteHost h in Remotes.Values) h.Stop();   // their ssh sessions
             foreach (TrackerClient t in Trackers.Values) t.Stop();
             if (share != null) share.Dispose();
+            if (Tray != null) Tray.Dispose();
             base.OnFormClosed(e);
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (WindowState == FormWindowState.Minimized)
+            {
+                if (Tray != null && Tray.MinimizeToTray && !InTray) HideToTray();
+            }
+            else if (Visible && !InTray)
+            {
+                lastNormalState = WindowState;
+            }
+        }
+
+        internal void HideToTray()
+        {
+            InTray = true;
+            if (!TestMode) ShowInTaskbar = false;
+            Hide();
+        }
+
+        internal void RestoreFromTray()
+        {
+            InTray = false;
+            if (!TestMode)
+            {
+                ShowInTaskbar = true;
+                if (Opacity < 1) Opacity = 1;
+            }
+            if (!Visible) Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = lastNormalState;
+            if (!TestMode) Activate();
+        }
+
+        internal void ToggleFromTray()
+        {
+            if (InTray || !Visible || WindowState == FormWindowState.Minimized) RestoreFromTray();
+            else HideToTray();
         }
 
         // Windows says a device arrived or left: scan soon (several messages come at once).
@@ -200,10 +267,9 @@ namespace BarkBarkTracker
         {
             const int WM_DEVICECHANGE = 0x219;
             if (m.Msg == WM_DEVICECHANGE) { devChangeTimer.Stop(); devChangeTimer.Start(); }
-            if (m.Msg == WM_SHOW_RUNNING && m.WParam == (IntPtr)WM_SHOW_RUNNING_KEY)
+            if ((m.Msg == WM_SHOW_RUNNING && m.WParam == (IntPtr)WM_SHOW_RUNNING_KEY) || (showRunningMsg != 0 && m.Msg == showRunningMsg))
             {
-                if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-                Activate();   // the user started a second copy: bring this one up instead
+                RestoreFromTray();   // the user started a second copy: bring this one up instead
             }
             base.WndProc(ref m);
         }
@@ -252,7 +318,7 @@ namespace BarkBarkTracker
         {
             buildTimer.Stop();
             bool front = GetForegroundWindow() == Handle;
-            string args = "/after " + Process.GetCurrentProcess().Id + (WindowState == FormWindowState.Minimized ? " " + Startup.Argument : "");
+            string args = "/after " + Process.GetCurrentProcess().Id + (InTray || WindowState == FormWindowState.Minimized ? " " + Startup.Argument : "");
             if (!front) args += " /behind " + GetWindow(Handle, 3 /* GW_HWNDPREV: the window above this one */).ToInt64();
             try
             {
@@ -270,10 +336,14 @@ namespace BarkBarkTracker
 
         // ---- a second copy shows the first ----
         const int WM_SHOW_RUNNING = 0x8000 + 0x51, WM_SHOW_RUNNING_KEY = 0x5B5B;
+        static readonly int showRunningMsg = RegisterWindowMessage(App.IsDebug ? "BarkBarkSystemTracker.Debug.ShowRunning" : "BarkBarkSystemTracker.ShowRunning");
         [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int RegisterWindowMessage(string name);
 
         public static void ShowRunningCopy()
         {
+            if (showRunningMsg != 0)
+                PostMessage(new IntPtr(0xFFFF), showRunningMsg, IntPtr.Zero, IntPtr.Zero);
             int me = Process.GetCurrentProcess().Id;
             foreach (Process p in Process.GetProcessesByName(Process.GetCurrentProcess().ProcessName))
                 if (p.Id != me && p.MainWindowHandle != IntPtr.Zero)
@@ -545,6 +615,7 @@ namespace BarkBarkTracker
             if (relayout) LayoutCards(); else { Dash.Relayout(); Dash.Invalidate(); }
             header.ReadMs = sensors != null ? sensors.LastUpdateMs : 0;
             if (tabs.Selected == 1) FillSensors();
+            if (Tray != null) Tray.UpdateSnapshot(s);
         }
 
         // ---- disks and network, from the 10-per-second sampler ----
@@ -566,6 +637,7 @@ namespace BarkBarkTracker
             lastActivity = a;
             FillDisks(a);
             FillNetwork(a);
+            if (Tray != null) Tray.UpdateNetwork(a.DownBps, a.UpBps);
             if (ZoomFits && ++activityTicks % 5 == 0) FitZoom(false);
             Dash.Relayout();
             Dash.Invalidate();
@@ -864,6 +936,7 @@ namespace BarkBarkTracker
                 foreach (BandwidthAlert a in Alerts.Check(s, DateTime.Now))
                 {
                     AddLog("Bandwidth alert", a.App, (a.Upload ? "Upload " : "Download ") + Fmt.Rate(a.Bps));
+                    if (Tray != null) Tray.RecordAlert("Bandwidth", a.App + " " + (a.Upload ? "↑ " : "↓ ") + Fmt.Rate(a.Bps));
                     ShowAlert(a);
                 }
         }
@@ -1043,8 +1116,85 @@ namespace BarkBarkTracker
                 d.ApplyTo(Alerts);
                 Alerts.Save();
                 AddLog("Settings", "Bandwidth alerts", AlertSummary());
+                SyncTrayAlerts();
             }
             FillAppCards(false);
+        }
+
+        // ---- internet health watchdog ----
+
+        internal static Action<InternetAlertBatch> ShowInternetAlert = ShowInternetErrorBox;
+        internal static Func<InternetWatchdogDialog, IWin32Window, DialogResult> ShowInternetWatchdogDialog =
+            delegate(InternetWatchdogDialog d, IWin32Window owner) { return d.ShowDialog(owner); };
+        internal readonly InternetWatchdog Watchdog = new InternetWatchdog();
+        int watchdogRunning;
+
+        static void ShowInternetErrorBox(InternetAlertBatch b)
+        {
+            const string key = "__internet_watchdog__";
+            lock (openAlerts) { if (!openAlerts.Add(key)) return; }
+            System.Threading.Thread t = new System.Threading.Thread(delegate()
+            {
+                try { MessageBoxW(IntPtr.Zero, b.Text, b.Caption, 0x10 | 0x40000 | 0x10000); }   // error icon, topmost, foreground
+                finally { lock (openAlerts) openAlerts.Remove(key); }
+            }) { IsBackground = true, Name = "internet-alert" };
+            t.SetApartmentState(System.Threading.ApartmentState.STA);
+            t.Start();
+        }
+
+        internal void EditInternetWatchdog()
+        {
+            bool runNow = false;
+            using (InternetWatchdogDialog d = new InternetWatchdogDialog(Watchdog))
+            {
+                if (ShowInternetWatchdogDialog(d, this) != DialogResult.OK) return;
+                d.ApplyTo(Watchdog);
+                Watchdog.Save();
+                runNow = d.CheckNowRequested;
+                AddLog("Settings", "Internet health watchdog", Watchdog.Summary());
+                SyncTrayAlerts();
+            }
+            if (runNow) RunWatchdogAsync(true);
+        }
+
+        internal void RunWatchdogAsync(bool force)
+        {
+            double idle = Native.GetIdleSeconds();
+            if (!force && !Watchdog.ShouldRunNow(DateTime.Now, idle)) return;
+            if (System.Threading.Interlocked.CompareExchange(ref watchdogRunning, 1, 0) != 0) return;
+            if (force) AddLog("Internet", "Health check started", "Checking Cloudflare, Google, YouTube, X and Netflix...");
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    WatchdogRun run = Watchdog.RunProbes(idle);
+                    Post(delegate { OnWatchdogRun(run, force); });
+                }
+                catch (Exception ex)
+                {
+                    Log.Write(ex);
+                    Post(delegate { AddLog("Internet", "Health check failed", ex.Message); });
+                }
+                finally { System.Threading.Interlocked.Exchange(ref watchdogRunning, 0); }
+            });
+        }
+
+        internal void OnWatchdogRun(WatchdogRun run, bool force)
+        {
+            if (run == null) return;
+            if (run.Alerts.Count == 0)
+            {
+                if (force) AddLog("Internet", "Health check OK", run.OneLineSummary());
+                return;
+            }
+            foreach (InternetAlert a in run.Alerts)
+            {
+                AddLog("Internet", a.Kind + " (" + a.Scope + ")", a.Summary);
+                if (Tray != null) Tray.RecordAlert("Internet", a.Kind + ": " + a.Scope);
+            }
+            List<InternetAlert> fresh = force ? run.Alerts : Watchdog.FilterCooldown(run.Alerts, DateTime.Now);
+            if (fresh.Count > 0)
+                ShowInternetAlert(new InternetAlertBatch { Timestamp = run.Timestamp, Alerts = fresh });
         }
 
         // Apps page, right-click an app: its own limit, never alert, or back to the rule for every app.
@@ -1897,16 +2047,52 @@ namespace BarkBarkTracker
             alertsItem.ToolTipText = "Warns you when any app uses more network than you set.";
             alertsItem.ForeColor = Theme.Text;
             optionsMenu.Items.Add(alertsItem);
+            ToolStripMenuItem watchdogItem = new ToolStripMenuItem("Internet health watchdog...", null, delegate { EditInternetWatchdog(); });
+            watchdogItem.ToolTipText = "Checks YouTube, X and Netflix video CDNs for throttling while you're away.";
+            watchdogItem.ForeColor = Theme.Text;
+            optionsMenu.Items.Add(watchdogItem);
             ZoomFitItem = new ToolStripMenuItem("Fit overview to window", null, delegate { SetZoom(null); }) { Checked = ZoomFits, ForeColor = Theme.Text };
             ZoomFitItem.ToolTipText = "Ctrl + mouse wheel or Ctrl +/- to zoom. Ctrl+0 fits again.";
             optionsMenu.Items.Add(ZoomFitItem);
             ShareItem = new ToolStripMenuItem("Share over Tailscale", null, delegate { SetShare(share == null, true); }) { ForeColor = Theme.Text };
             ShareItem.ToolTipText = "Lets your own devices on Tailscale see this PC's Overview.";
             optionsMenu.Items.Add(ShareItem);
+            MinimizeToTrayItem = new ToolStripMenuItem("Minimize to tray", null, delegate
+            {
+                bool next = !MinimizeToTrayItem.Checked;
+                MinimizeToTrayItem.Checked = next;
+                if (Tray != null) Tray.SetMinimizeToTray(next);
+            }) { Checked = Settings.Get("tray.minimize") != "off", ForeColor = Theme.Text };
+            MinimizeToTrayItem.ToolTipText = "Hides the window into the system tray when minimized.";
+            optionsMenu.Items.Add(MinimizeToTrayItem);
             Alerts.Load();
+            Watchdog.Load();
             BuildAppMenu();
             BuildStartupMenu();
             BuildHelpMenu();
+        }
+
+        void BuildTray()
+        {
+            Tray = new TrayManager(Icon, new ToolStripProfessionalRenderer(new DarkColors()), TestMode);
+            Tray.IsWindowVisible = delegate { return Visible && !InTray && WindowState != FormWindowState.Minimized; };
+            Tray.RestoreWindowRequested += RestoreFromTray;
+            Tray.ToggleWindowRequested += ToggleFromTray;
+            Tray.EditBandwidthAlertsRequested += delegate { RestoreFromTray(); EditAlerts(); };
+            Tray.EditWatchdogRequested += delegate { RestoreFromTray(); EditInternetWatchdog(); };
+            Tray.CheckInternetNowRequested += delegate { RunWatchdogAsync(true); };
+            Tray.MinimizeToTrayChanged += delegate(bool on) { if (MinimizeToTrayItem != null) MinimizeToTrayItem.Checked = on; };
+            Tray.ToggleStartupRequested += ToggleStartup;
+            Tray.CheckUpdateRequested += delegate { RestoreFromTray(); if (pendingRelease != null) AskAndUpdate(pendingRelease); else CheckForUpdate(true); };
+            Tray.ExitRequested += delegate { Close(); };
+            SyncTrayAlerts();
+        }
+
+        void SyncTrayAlerts()
+        {
+            if (Tray == null) return;
+            bool watching = Alerts.On || Watchdog.Enabled;
+            Tray.UpdateAlertConfig(watching, AlertSummary(), Watchdog.Enabled ? "every " + Watchdog.IntervalMinutes + " min" : "off");
         }
 
         void LoadStartupState()
@@ -1929,6 +2115,7 @@ namespace BarkBarkTracker
         {
             StartupItem.Checked = on;
             StartupItem.Enabled = true;
+            if (Tray != null && Tray.StartupItem != null) { Tray.StartupItem.Checked = on; Tray.StartupItem.Enabled = true; }
             Settings.Set("startup", on ? "on" : "off");
         }
 
@@ -2070,6 +2257,7 @@ namespace BarkBarkTracker
             if (!manual && Settings.Get("update.skipped") == r.Tag) return;
             pendingRelease = r;
             updateItem.Text = "Update to version " + r.Version;
+            if (Tray != null && Tray.UpdateItem != null) Tray.UpdateItem.Text = updateItem.Text;
             AskAndUpdate(r);
         }
 
@@ -2079,6 +2267,7 @@ namespace BarkBarkTracker
             if (choice == "later") return;
             pendingRelease = null;
             updateItem.Text = "Check for updates";
+            if (Tray != null && Tray.UpdateItem != null) Tray.UpdateItem.Text = updateItem.Text;
             if (choice == "skip") Settings.Set("update.skipped", r.Tag);
             else if (choice == "update") StartUpdate(r);
         }
@@ -2177,7 +2366,8 @@ namespace BarkBarkTracker
         void SaveBounds()
         {
             Rectangle r = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
-            Settings.Set("window", r.X + "," + r.Y + "," + r.Width + "," + r.Height + "," + (WindowState == FormWindowState.Maximized ? "1" : "0"));
+            bool max = InTray ? lastNormalState == FormWindowState.Maximized : WindowState == FormWindowState.Maximized;
+            Settings.Set("window", r.X + "," + r.Y + "," + r.Width + "," + r.Height + "," + (max ? "1" : "0"));
         }
     }
 

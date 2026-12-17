@@ -47,6 +47,31 @@ namespace BarkBarkTracker
         [DllImport("kernel32.dll")]
         public static extern ulong GetTickCount64();
 
+        [DllImport("kernel32.dll")]
+        public static extern uint GetTickCount();
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct LASTINPUTINFO
+        {
+            public uint cbSize;
+            public uint dwTime;
+        }
+
+        [DllImport("user32.dll")]
+        static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+        public static double ComputeIdleSeconds(uint tickNowMs, uint lastInputMs)
+        {
+            return unchecked(tickNowMs - lastInputMs) / 1000.0;
+        }
+
+        public static double GetIdleSeconds()
+        {
+            LASTINPUTINFO lii = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO)) };
+            if (!GetLastInputInfo(ref lii)) return 0;
+            return ComputeIdleSeconds(GetTickCount(), lii.dwTime);
+        }
+
         public static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
 
         public static bool IsAdmin()
