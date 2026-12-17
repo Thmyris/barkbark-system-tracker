@@ -35,6 +35,19 @@ namespace BarkBarkTracker
             if (filled < Count) filled++;
         }
 
+        // Spread a multi-tick sample (e.g. after a brief stall) evenly across 'span' ticks
+        // so one late sample never creates a fake mega-spike.
+        public void AddSpan(long b, long o, int span)
+        {
+            if (span <= 1) { Add(b, o); return; }
+            if (span > Count) span = Count;
+            long sb = Math.Max(0, b), so = Math.Max(0, o);
+            long pb = sb / span, rb = sb % span;
+            long po = so / span, ro = so % span;
+            for (int i = 0; i < span; i++)
+                Add(pb + (i < rb ? 1 : 0), po + (i < ro ? 1 : 0));
+        }
+
         // Oldest first; ticks not yet seen are 0.
         public long[] Bytes() { return Ordered(bytes); }
         public long[] Ops() { return Ordered(ops); }
@@ -83,7 +96,12 @@ namespace BarkBarkTracker
             p.PeakBps = peak / tickS;
             if (peak < floor || p.Bytes < floor * 3) return p;   // idle
 
-            long thr = Math.Max(floor, (long)(peak * 0.05));
+            // Use the byte-weighted median tick (where 50% of transferred bytes sit at or above)
+            // as the reference level instead of the raw peak, so a single outlier spike or cache
+            // flush cannot push the threshold above a sustained transfer, while real bursts over
+            // low background chatter still keep a high threshold.
+            long refLevel = ByteWeightedMedian(bytes, p.Bytes);
+            long thr = Math.Max(floor, (long)(refLevel * 0.05));
             bool[] on = new bool[bytes.Length];
             for (int i = 0; i < bytes.Length; i++) on[i] = bytes[i] >= thr;
             for (int i = 1; i < bytes.Length - 1; i++) if (!on[i] && on[i - 1] && on[i + 1]) on[i] = true;   // bridge one quiet tick
@@ -126,6 +144,20 @@ namespace BarkBarkTracker
             else if (p.MedianRunS >= 3) p.Kind = "batches";
             else p.Kind = "mixed";
             return p;
+        }
+
+        static long ByteWeightedMedian(long[] bytes, long total)
+        {
+            if (bytes.Length == 0 || total <= 0) return 0;
+            long[] s = (long[])bytes.Clone();
+            Array.Sort(s);
+            long half = (total + 1) / 2, acc = 0;
+            for (int i = s.Length - 1; i >= 0; i--)
+            {
+                acc += s[i];
+                if (acc >= half) return s[i];
+            }
+            return s[s.Length - 1];
         }
 
         static double Median(List<int> l)
@@ -235,6 +267,7 @@ namespace BarkBarkTracker
             public bool HasLast;
             public readonly Ticks Read = new Ticks(), Write = new Ticks();
             public double ReadTime, WriteTime, IdleTime, Elapsed;   // this second, 100 ns units / seconds
+            public long ReadOps, WriteOps;
             public int QueueMax;
         }
 
@@ -251,23 +284,27 @@ namespace BarkBarkTracker
         readonly List<DiskState> disks = new List<DiskState>();
         readonly Dictionary<string, NetState> nets = new Dictionary<string, NetState>();
         readonly Ticks sumDown = new Ticks(), sumUp = new Ticks();
+        int refreshingMeta;
 
         void Loop()
         {
-            try { OpenDisks(); } catch (Exception ex) { Log.Write(ex); }
+            try { OpenDisks(); RefreshAdapters(); RefreshVolumes(); } catch (Exception ex) { Log.Write(ex); }
             System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
             long nextTick = 0;
             int tick = 0;
             double lastAt = 0;
+            double tickS = Ticks.TickMs / 1000.0;
+            double windowS = Ticks.Count * tickS;
             while (!stop)
             {
                 try
                 {
-                    if (tick % 100 == 0) { RefreshAdapters(); RefreshVolumes(); }   // every 10 s
-                    double now = clock.Elapsed.TotalSeconds, dt = tick == 0 ? 0.1 : now - lastAt;
+                    if (tick > 0 && tick % 100 == 0) KickMetaRefresh();   // every 10 s, off the 100 ms loop
+                    double now = clock.Elapsed.TotalSeconds, dt = tick == 0 ? tickS : now - lastAt;
                     lastAt = now;
-                    SampleDisks(dt);
-                    SampleNet();
+                    int span = dt > windowS ? 0 : Math.Max(1, (int)Math.Round(dt / tickS));
+                    SampleDisks(dt, span);
+                    SampleNet(span);
                     tick++;
                     if (tick % 10 == 0 && Updated != null && !stop) Updated(Build());
                 }
@@ -278,6 +315,17 @@ namespace BarkBarkTracker
                 if (wait > 0) wake.WaitOne(wait);
             }
             foreach (DiskState d in disks) d.Handle.Dispose();
+        }
+
+        void KickMetaRefresh()
+        {
+            if (Interlocked.CompareExchange(ref refreshingMeta, 1, 0) != 0) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { if (!stop) { RefreshAdapters(); RefreshVolumes(); } }
+                catch (Exception ex) { Log.Write(ex); }
+                finally { Interlocked.Exchange(ref refreshingMeta, 0); }
+            });
         }
 
         // ---- disks ----
@@ -389,20 +437,30 @@ namespace BarkBarkTracker
             }
         }
 
-        void SampleDisks(double dt)
+        void SampleDisks(double dt, int span)
         {
             foreach (DiskState d in disks)
             {
                 DiskPerf p;
                 if (!Perf(d.Handle, out p)) { d.Read.Add(0, 0); d.Write.Add(0, 0); continue; }
-                if (d.HasLast)
+                if (d.HasLast && span > 0)
                 {
-                    d.Read.Add(p.BytesRead - d.Last.BytesRead, p.ReadCount - d.Last.ReadCount);
-                    d.Write.Add(p.BytesWritten - d.Last.BytesWritten, p.WriteCount - d.Last.WriteCount);
+                    long rb = p.BytesRead - d.Last.BytesRead, wb = p.BytesWritten - d.Last.BytesWritten;
+                    long ro = (long)p.ReadCount - d.Last.ReadCount, wo = (long)p.WriteCount - d.Last.WriteCount;
+                    d.Read.AddSpan(rb, ro, span);
+                    d.Write.AddSpan(wb, wo, span);
+                    d.ReadOps += Math.Max(0, ro);
+                    d.WriteOps += Math.Max(0, wo);
                     d.ReadTime += p.ReadTime - d.Last.ReadTime;
                     d.WriteTime += p.WriteTime - d.Last.WriteTime;
                     d.IdleTime += p.IdleTime - d.Last.IdleTime;
                     d.Elapsed += dt;
+                }
+                else if (d.HasLast && span == 0)
+                {
+                    // System sleep / multi-minute gap: don't dump accumulated bytes into one tick.
+                    d.Read.Add(0, 0);
+                    d.Write.Add(0, 0);
                 }
                 d.QueueMax = Math.Max(d.QueueMax, (int)p.QueueDepth);
                 d.Last = p;
@@ -414,34 +472,56 @@ namespace BarkBarkTracker
 
         // ---- network ----
 
+        sealed class AdapterMeta
+        {
+            public string Id, Name, Description, Type, Address;
+            public long Speed;
+            public bool Virtual;
+            public NetworkInterface Nic;
+        }
+
         void RefreshAdapters()
         {
             NetworkInterface[] all;
             try { all = NetworkInterface.GetAllNetworkInterfaces(); }
             catch (Exception ex) { Log.Write(ex); return; }
-            foreach (NetState n in nets.Values) n.Seen = false;
+            List<AdapterMeta> found = new List<AdapterMeta>();
             foreach (NetworkInterface ni in all)
             {
                 if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback || ni.OperationalStatus != OperationalStatus.Up) continue;
-                NetState s;
-                if (!nets.TryGetValue(ni.Id, out s)) nets[ni.Id] = s = new NetState { Info = new NetActivity() };
-                s.Nic = ni;
-                s.Seen = true;
-                s.Info.Name = ni.Name;
-                s.Info.Description = ni.Description;
-                s.Info.Type = TypeOf(ni);
-                s.Info.Speed = ni.Speed;
-                s.Info.Virtual = IsVirtual(ni);
+                AdapterMeta m = new AdapterMeta
+                {
+                    Id = ni.Id, Nic = ni, Name = ni.Name, Description = ni.Description,
+                    Type = TypeOf(ni), Speed = ni.Speed, Virtual = IsVirtual(ni), Address = ""
+                };
                 try
                 {
                     foreach (UnicastIPAddressInformation a in ni.GetIPProperties().UnicastAddresses)
-                        if (a.Address.AddressFamily == AddressFamily.InterNetwork) { s.Info.Address = a.Address.ToString(); break; }
+                        if (a.Address.AddressFamily == AddressFamily.InterNetwork) { m.Address = a.Address.ToString(); break; }
                 }
                 catch (Exception) { }
+                found.Add(m);
             }
-            List<string> gone = new List<string>();
-            foreach (KeyValuePair<string, NetState> kv in nets) if (!kv.Value.Seen) gone.Add(kv.Key);
-            foreach (string g in gone) nets.Remove(g);
+            lock (nets)
+            {
+                foreach (NetState n in nets.Values) n.Seen = false;
+                foreach (AdapterMeta m in found)
+                {
+                    NetState s;
+                    if (!nets.TryGetValue(m.Id, out s)) nets[m.Id] = s = new NetState { Info = new NetActivity() };
+                    s.Nic = m.Nic;
+                    s.Seen = true;
+                    s.Info.Name = m.Name;
+                    s.Info.Description = m.Description;
+                    s.Info.Type = m.Type;
+                    s.Info.Speed = m.Speed;
+                    s.Info.Virtual = m.Virtual;
+                    s.Info.Address = m.Address;
+                }
+                List<string> gone = new List<string>();
+                foreach (KeyValuePair<string, NetState> kv in nets) if (!kv.Value.Seen) gone.Add(kv.Key);
+                foreach (string g in gone) nets.Remove(g);
+            }
         }
 
         internal static bool IsVirtual(NetworkInterface ni)
@@ -470,10 +550,12 @@ namespace BarkBarkTracker
             }
         }
 
-        void SampleNet()
+        void SampleNet(int span)
         {
+            List<NetState> list;
+            lock (nets) list = new List<NetState>(nets.Values);
             long sd = 0, su = 0, sdp = 0, sup = 0;
-            foreach (NetState n in nets.Values)
+            foreach (NetState n in list)
             {
                 long down, up, dpk, upk;
                 try
@@ -484,19 +566,32 @@ namespace BarkBarkTracker
                     upk = st.UnicastPacketsSent + st.NonUnicastPacketsSent;
                 }
                 catch (Exception) { n.Down.Add(0, 0); n.Up.Add(0, 0); continue; }
-                if (n.HasLast)
+                if (n.HasLast && span > 0)
                 {
                     long dd = down - n.LastDown, du = up - n.LastUp, ddp = dpk - n.LastDownPk, dup = upk - n.LastUpPk;
-                    n.Down.Add(dd, ddp);
-                    n.Up.Add(du, dup);
+                    n.Down.AddSpan(dd, ddp, span);
+                    n.Up.AddSpan(du, dup, span);
                     if (!n.Info.Virtual) { sd += Math.Max(0, dd); su += Math.Max(0, du); sdp += Math.Max(0, ddp); sup += Math.Max(0, dup); }
+                }
+                else if (n.HasLast && span == 0)
+                {
+                    n.Down.Add(0, 0);
+                    n.Up.Add(0, 0);
                 }
                 n.LastDown = down; n.LastUp = up; n.LastDownPk = dpk; n.LastUpPk = upk;
                 n.HasLast = true;
                 n.Info.TotalDown = down; n.Info.TotalUp = up;
             }
-            sumDown.Add(sd, sdp);
-            sumUp.Add(su, sup);
+            if (span > 0)
+            {
+                sumDown.AddSpan(sd, sdp, span);
+                sumUp.AddSpan(su, sup, span);
+            }
+            else
+            {
+                sumDown.Add(0, 0);
+                sumUp.Add(0, 0);
+            }
         }
 
         // ---- once a second ----
@@ -511,23 +606,26 @@ namespace BarkBarkTracker
                 lock (d)
                     a = new DiskActivity { Number = i.Number, Model = i.Model, Bus = i.Bus, Ssd = i.Ssd, Size = i.Size, Volumes = i.Volumes, TotalRead = i.TotalRead, TotalWritten = i.TotalWritten };
                 long rb = d.Read.Last(10, false), wb = d.Write.Last(10, false), ro = d.Read.Last(10, true), wo = d.Write.Last(10, true);
-                double el = d.Elapsed > 0 ? d.Elapsed : sec;
+                double el = d.Elapsed > 0 ? Math.Min(d.Elapsed, sec) : sec;
                 a.ReadBps = rb / el; a.WriteBps = wb / el;
                 a.ReadIops = ro / el; a.WriteIops = wo / el;
                 a.ReadBytesPerOp = ro > 0 ? rb / (double)ro : 0;
                 a.WriteBytesPerOp = wo > 0 ? wb / (double)wo : 0;
-                a.ReadMs = ro > 0 ? d.ReadTime / ro / 10000.0 : 0;     // 100 ns units
-                a.WriteMs = wo > 0 ? d.WriteTime / wo / 10000.0 : 0;
+                a.ReadMs = d.ReadOps > 0 ? d.ReadTime / d.ReadOps / 10000.0 : 0;     // 100 ns units
+                a.WriteMs = d.WriteOps > 0 ? d.WriteTime / d.WriteOps / 10000.0 : 0;
                 a.ActivePct = d.Elapsed > 0 ? Math.Max(0, Math.Min(100, 100 - d.IdleTime / (d.Elapsed * 1e7) * 100)) : 0;
                 a.Queue = d.QueueMax;
                 a.ReadTicks = d.Read.Bytes(); a.WriteTicks = d.Write.Bytes();
                 a.Read = Pattern.Of(a.ReadTicks, d.Read.Ops(), Ticks.TickMs / 1000.0, Pattern.DefaultFloor);
                 a.Write = Pattern.Of(a.WriteTicks, d.Write.Ops(), Ticks.TickMs / 1000.0, Pattern.DefaultFloor);
                 d.ReadTime = d.WriteTime = d.IdleTime = d.Elapsed = 0;
+                d.ReadOps = d.WriteOps = 0;
                 d.QueueMax = 0;
                 s.Disks.Add(a);
             }
-            foreach (NetState n in nets.Values)
+            List<NetState> netList;
+            lock (nets) netList = new List<NetState>(nets.Values);
+            foreach (NetState n in netList)
             {
                 NetActivity i = n.Info;
                 NetActivity a = new NetActivity

@@ -548,7 +548,7 @@ static class TrackerTests
             d.Hide();
             return DialogResult.OK;
         };
-        Ui(delegate { form.EditAlerts(); });
+        Ui(delegate { form.Alerts.PerApp.Clear(); form.Alerts.Save(); form.EditAlerts(); });
         Check("alerts", "the dialog sets the rule", Ui(delegate { return form.Alerts.DownMBps == 2 && form.Alerts.UpMBps == 0 && form.Alerts.Seconds == 1; }) &&
               Settings.Get("alert.down") == "2", "");
         ProcessSnapshot fake = new ProcessSnapshot { NetworkAvailable = true };
@@ -596,7 +596,7 @@ static class TrackerTests
               Ui(delegate { return LogText(); }).Contains("Bandwidth alert|steam.exe"), shown.Count + " shown");
         string firstRow = Ui(delegate { return form.AppGrid.Rows.Count > 0 ? form.AppGrid.Rows[0].Cells[0].Value as string : ""; });
         Check("apps", "Apps page: the busiest app first", firstRow == "steam.exe" && Ui(delegate { return form.AppGrid.Rows.Count; }) == 5, firstRow);
-        typeof(MainForm).GetMethod("SortApps", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(form, new object[] { 7 });
+        Ui(delegate { typeof(MainForm).GetMethod("SortApps", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(form, new object[] { 7 }); });
         firstRow = Ui(delegate { return form.AppGrid.Rows[0].Cells[0].Value as string; });
         Check("apps", "sorting by memory puts the largest first", firstRow == "chrome.exe", firstRow);
         string vramCell = Ui(delegate
@@ -760,6 +760,30 @@ static class TrackerTests
         for (int i = 0; i < 600; i++) if (i % 10 != 5) on.Add(i);
         Pattern steady = Pattern.Of(Ticks_(on.ToArray()), null, tick, f);
         Check("activity", "a steady stream with single-tick dips stays one stream", steady.Kind == "steady" && steady.Runs == 1, steady.Describe());
+        // sustained file copy with a single huge spike (e.g. cache burst or stall) stays steady, not "short bursts"
+        long[] copyWithSpike = new long[600];
+        for (int i = 0; i < 600; i++) copyWithSpike[i] = 5L << 20;
+        copyWithSpike[120] = 400L << 20;
+        Pattern steadySpike = Pattern.Of(copyWithSpike, null, tick, f);
+        Check("activity", "sustained copy with a huge spike stays steady", steadySpike.Kind == "steady" && steadySpike.Runs == 1, steadySpike.Describe());
+        // sustained NVMe writes with periodic larger cache flushes stay steady
+        long[] nvmeFlush = new long[600];
+        for (int i = 0; i < 600; i++) nvmeFlush[i] = (i % 12 == 0) ? (12L << 20) : (1600L << 10);
+        Pattern steadyFlush = Pattern.Of(nvmeFlush, null, tick, f);
+        Check("activity", "sustained writes with periodic cache flushes stay steady", steadyFlush.Kind == "steady" && steadyFlush.Runs == 1, steadyFlush.Describe());
+        // genuine bursts over low background chatter still classify as short bursts
+        long[] burstsOverChatter = new long[600];
+        for (int i = 0; i < 600; i++) burstsOverChatter[i] = 15L << 10;
+        for (int b = 100; b <= 500; b += 200) { burstsOverChatter[b] = 20L << 20; burstsOverChatter[b + 1] = 20L << 20; }
+        Pattern chatterBursts = Pattern.Of(burstsOverChatter, null, tick, f);
+        Check("activity", "real bursts over low chatter still show as short bursts", chatterBursts.Kind == "bursts" && chatterBursts.Runs == 3, chatterBursts.Describe());
+        // Ticks.AddSpan spreads a multi-tick stall evenly without creating a fake spike
+        Ticks spanTicks = new Ticks();
+        spanTicks.AddSpan(400L << 20, 400, 80);
+        long[] spanArr = spanTicks.Bytes();
+        long spanSum = 0, spanMax = 0;
+        for (int i = 0; i < spanArr.Length; i++) { spanSum += spanArr[i]; if (spanArr[i] > spanMax) spanMax = spanArr[i]; }
+        Check("activity", "Ticks.AddSpan spreads a stall across ticks without a fake spike", spanSum == (400L << 20) && spanMax == (5L << 20), "sum=" + spanSum + " max=" + spanMax);
         Pattern idle = Pattern.Of(new long[600], null, tick, f);
         long[] crumbs = new long[600];
         for (int i = 0; i < 600; i += 10) crumbs[i] = 512;   // 5 KB/s of chatter

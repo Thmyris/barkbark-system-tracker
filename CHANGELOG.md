@@ -6,6 +6,11 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.23)
 
+- **Sustained disk transfers stay "steady stream":** fixed a bug where a stall during the 10-second
+  volume/adapter refresh or a single high-throughput cache spike made continuous file copies show as
+  "short bursts · 1× 0.1 s". Volume and adapter refreshes now run off the 100 ms sampler loop,
+  delayed samples are spread across elapsed ticks, and burst detection uses a byte-weighted median
+  threshold instead of the raw peak.
 - **Minimize to tray & live stat tray icons:** minimizing hides the tracker to the system tray
   (toggleable in Options or the tray menu). Right-click the tray icon to see live stats, manage
   network alerts, and turn on individual tray icons for CPU/GPU temperatures (°C), CPU/GPU/RAM/VRAM
