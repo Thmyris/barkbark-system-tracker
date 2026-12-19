@@ -2,6 +2,7 @@
 // TCP SYN drops while the user is away, comparing them against a local Cloudflare baseline and a
 // neutral Google international control.
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -572,26 +573,7 @@ namespace BarkBarkTracker
                 string apiUrl = "https://api.fast.com/netflix/speedtest/v2?https=true&token=" +
                                 Uri.EscapeDataString(tokMatch.Groups[1].Value) + "&urlCount=5";
                 string raw = FetchString(apiUrl, BrowserUa, 10000, null);
-                JavaScriptSerializer js = new JavaScriptSerializer();
-                Dictionary<string, object> data = js.Deserialize<Dictionary<string, object>>(raw);
-                object targetsObj;
-                if (data == null || !data.TryGetValue("targets", out targetsObj))
-                    throw new InvalidOperationException("No Netflix OCA targets returned");
-                object[] items = targetsObj as object[];
-                List<string> urls = new List<string>();
-                if (items != null)
-                {
-                    foreach (object item in items)
-                    {
-                        Dictionary<string, object> d = item as Dictionary<string, object>;
-                        object uObj;
-                        if (d != null && d.TryGetValue("url", out uObj) && uObj != null)
-                        {
-                            urls.Add(uObj.ToString());
-                            if (urls.Count >= 4) break;
-                        }
-                    }
-                }
+                List<string> urls = ParseNetflixTargetUrls(raw, 4);
                 if (urls.Count == 0) throw new InvalidOperationException("Empty Netflix OCA target list");
 
                 host = ExtractHost(urls[0]) ?? host;
@@ -604,6 +586,34 @@ namespace BarkBarkTracker
             {
                 return new ProbeResult { Ok = false, Host = host, Syn = TcpSynProbe(host), Error = ex.Message };
             }
+        }
+
+        // JavaScriptSerializer deserializes JSON arrays into ArrayList (IEnumerable), not object[].
+        public static List<string> ParseNetflixTargetUrls(string rawJson, int maxCount)
+        {
+            List<string> urls = new List<string>();
+            if (string.IsNullOrEmpty(rawJson) || maxCount <= 0) return urls;
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            Dictionary<string, object> data = js.Deserialize<Dictionary<string, object>>(rawJson);
+            object targetsObj;
+            if (data == null || !data.TryGetValue("targets", out targetsObj)) return urls;
+            IEnumerable items = targetsObj as IEnumerable;
+            if (items == null || targetsObj is string) return urls;
+            foreach (object item in items)
+            {
+                IDictionary<string, object> d = item as IDictionary<string, object>;
+                object uObj;
+                if (d != null && d.TryGetValue("url", out uObj) && uObj != null)
+                {
+                    string u = uObj.ToString();
+                    if (!string.IsNullOrEmpty(u))
+                    {
+                        urls.Add(u);
+                        if (urls.Count >= maxCount) break;
+                    }
+                }
+            }
+            return urls;
         }
 
         static string FetchString(string url, string ua, int timeoutMs, string referer)

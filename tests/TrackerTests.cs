@@ -1362,6 +1362,12 @@ static class TrackerTests
               aBlk.Count == 2 && aBlk.Exists(delegate(InternetAlert a) { return a.Target == "netflix" && a.Kind == "blocked"; }) &&
               aBlk.Exists(delegate(InternetAlert a) { return a.Target == "x" && a.Kind == "syn_loss"; }), aBlk.Count + " alerts");
 
+        // Fast.com v2 JSON parsing (JavaScriptSerializer returns ArrayList for JSON arrays, not object[])
+        string fastJson = "{\"targets\":[{\"url\":\"https://ipv4-c001.1.oca.nflxvideo.net/speedtest/range/0-0?c=tr\"},{\"url\":\"https://ipv4-c002.1.oca.nflxvideo.net/speedtest/range/0-0?c=tr\"}]}";
+        List<string> nfUrls = InternetWatchdog.ParseNetflixTargetUrls(fastJson, 4);
+        Check("internet watchdog", "ParseNetflixTargetUrls reads ArrayList from JavaScriptSerializer",
+              nfUrls.Count == 2 && nfUrls[0].Contains("oca.nflxvideo.net"), nfUrls.Count + " urls");
+
         // Cooldown deduplication
         List<InternetAlert> f1 = w.FilterCooldown(aSite, t0);
         List<InternetAlert> f2 = w.FilterCooldown(aSite, t0.AddMinutes(30));
