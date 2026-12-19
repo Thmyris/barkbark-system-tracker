@@ -276,6 +276,29 @@ namespace BarkBarkTracker
         public float? Load, MemUsedMb, MemTotalMb, Temp, Power;
     }
 
+    public sealed class RemoteService
+    {
+        public string Name = "";      // unit name without ".service"
+        public string Scope = "sys";  // "sys" or "user"
+        public string State = "";     // active, inactive, failed, activating, deactivating, reloading
+        public string SubState = "";  // running, dead, exited, start, ...
+        public bool Custom;           // regular .service file in /etc/systemd/system or ~/.config/systemd/user
+        public bool Alive { get { return State == "active"; } }
+        public bool Failed { get { return State == "failed"; } }
+        public bool Transitioning { get { return State == "activating" || State == "deactivating" || State == "reloading"; } }
+        public string StatusText
+        {
+            get
+            {
+                if (Alive) return "alive";
+                if (State == "activating" || State == "reloading") return "starting";
+                if (State == "deactivating") return "stopping";
+                if (Failed) return "dead (failed)";
+                return "dead";
+            }
+        }
+    }
+
     public sealed class RemoteSample
     {
         public DateTime Time;
@@ -294,6 +317,7 @@ namespace BarkBarkTracker
         public List<RemoteNet> Nets = new List<RemoteNet>();
         public List<RemoteFs> Filesystems = new List<RemoteFs>();
         public List<RemoteGpu> Gpus = new List<RemoteGpu>();
+        public List<RemoteService> Services = new List<RemoteService>();
         public float? CpuMhz, CpuMaxMhz;    // cpufreq
         public int? Throttled;              // Raspberry Pi: vcgencmd get_throttled bits
         public float? GpuCoreMhz;           // Raspberry Pi: VideoCore clock
@@ -310,6 +334,7 @@ namespace BarkBarkTracker
         readonly Dictionary<string, long[]> lastDisk = new Dictionary<string, long[]>();
         readonly Dictionary<string, long[]> lastNet = new Dictionary<string, long[]>();
         readonly Dictionary<string, Series> series = new Dictionary<string, Series>();
+        List<RemoteService> lastServices = new List<RemoteService>();
 
         sealed class Series
         {
@@ -342,6 +367,8 @@ namespace BarkBarkTracker
             List<long[]> cores = new List<long[]>();
             Dictionary<string, long[]> disk = new Dictionary<string, long[]>(), net = new Dictionary<string, long[]>();
             HashSet<string> readOnly = new HashSet<string>();
+            bool hasServices = false;
+            Dictionary<string, RemoteService> svcMap = null;
             foreach (string line in lines)
             {
                 string[] f = line.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
@@ -407,6 +434,36 @@ namespace BarkBarkTracker
                         break;
                     case "@@M":
                         if (f.Length >= 5 && Array.IndexOf(f[4].Split(','), "ro") >= 0) readOnly.Add(f[2].Replace("\\040", " "));
+                        break;
+                    case "@@UB":
+                        hasServices = true;
+                        svcMap = new Dictionary<string, RemoteService>(StringComparer.OrdinalIgnoreCase);
+                        break;
+                    case "@@U":
+                        // @@U <sys|user> <custom|unit> <unit.service> [activeState] [subState]
+                        if (f.Length >= 4)
+                        {
+                            if (svcMap == null) { hasServices = true; svcMap = new Dictionary<string, RemoteService>(StringComparer.OrdinalIgnoreCase); }
+                            string scope = f[1];
+                            bool custom = f[2] == "custom";
+                            string rawName = f[3];
+                            string name = rawName.EndsWith(".service", StringComparison.OrdinalIgnoreCase) ? rawName.Substring(0, rawName.Length - 8) : rawName;
+                            string state = f.Length >= 5 ? f[4].ToLowerInvariant() : "inactive";
+                            string sub = f.Length >= 6 ? f[5].ToLowerInvariant() : "";
+                            string key = scope + ":" + name;
+                            RemoteService cur;
+                            if (!svcMap.TryGetValue(key, out cur))
+                            {
+                                cur = new RemoteService { Name = name, Scope = scope, State = state, SubState = sub, Custom = custom };
+                                svcMap[key] = cur;
+                            }
+                            else
+                            {
+                                if (custom) cur.Custom = true;
+                                if (state.Length > 0 && (cur.State.Length == 0 || !custom)) cur.State = state;
+                                if (sub.Length > 0) cur.SubState = sub;
+                            }
+                        }
                         break;
                     case "@@F":
                         if (f.Length >= 7)
@@ -474,6 +531,21 @@ namespace BarkBarkTracker
             }
             s.Disks.Sort(delegate(RemoteDisk a, RemoteDisk b) { return string.CompareOrdinal(a.Name, b.Name); });
             s.Nets.Sort(delegate(RemoteNet a, RemoteNet b) { return b.DownTotal.CompareTo(a.DownTotal); });
+            if (hasServices)
+            {
+                List<RemoteService> svcs = new List<RemoteService>(svcMap.Values);
+                svcs.Sort(delegate(RemoteService a, RemoteService b)
+                {
+                    if (a.Custom != b.Custom) return a.Custom ? -1 : 1;
+                    int ra = a.Alive ? 2 : a.Transitioning ? 1 : 0;
+                    int rb = b.Alive ? 2 : b.Transitioning ? 1 : 0;
+                    if (ra != rb) return ra.CompareTo(rb);
+                    int nc = string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+                    return nc != 0 ? nc : string.CompareOrdinal(a.Scope, b.Scope);
+                });
+                lastServices = svcs;
+            }
+            s.Services = new List<RemoteService>(lastServices);
 
             lastUptime = uptime;
             lastCpu = cpu;
@@ -523,6 +595,7 @@ namespace BarkBarkTracker
             "uname -sm | sed 's/^/@@S /'\n" +
             "[ -r /proc/device-tree/model ] && echo \"@@P $(tr -d '\\000' < /proc/device-tree/model)\"\n" +
             "command -v vcgencmd >/dev/null 2>&1 && echo \"@@Q $(vcgencmd get_mem gpu 2>/dev/null | cut -d= -f2)\"\n" +
+            "svct=0\n" +
             "while :; do\n" +
             "echo \"@@T $(cut -d' ' -f1 /proc/uptime)\"\n" +
             "grep '^cpu' /proc/stat\n" +
@@ -537,6 +610,15 @@ namespace BarkBarkTracker
             "c=/sys/devices/system/cpu/cpu0/cpufreq; [ -r $c/scaling_cur_freq ] && echo \"@@C $(cat $c/scaling_cur_freq) $(cat $c/cpuinfo_max_freq 2>/dev/null)\"\n" +
             "command -v vcgencmd >/dev/null 2>&1 && echo \"@@V $(vcgencmd get_throttled 2>/dev/null | cut -d= -f2) $(vcgencmd measure_clock core 2>/dev/null | cut -d= -f2)\"\n" +
             "grep '^/dev/' /proc/mounts | sed 's/^/@@M /'\n" +
+            "if [ $((svct % 5)) -eq 0 ] && command -v systemctl >/dev/null 2>&1; then\n" +
+            "  echo @@UB\n" +
+            "  xr=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}\n" +
+            "  for f in /etc/systemd/system/*.service; do [ -f \"$f\" ] && [ ! -L \"$f\" ] && u=${f##*/} && echo \"@@U sys custom $u $(systemctl is-active \"$u\" 2>/dev/null)\"; done\n" +
+            "  for f in \"$HOME/.config/systemd/user\"/*.service; do [ -f \"$f\" ] && [ ! -L \"$f\" ] && u=${f##*/} && echo \"@@U user custom $u $(XDG_RUNTIME_DIR=$xr systemctl --user is-active \"$u\" 2>/dev/null)\"; done\n" +
+            "  systemctl list-units --type=service --state=running,failed,activating,deactivating,reloading --no-pager --no-legend --plain 2>/dev/null | while read -r u ld act sub rest; do [ -n \"$u\" ] && echo \"@@U sys unit $u $act $sub\"; done\n" +
+            "  XDG_RUNTIME_DIR=$xr systemctl --user list-units --type=service --state=running,failed,activating,deactivating,reloading --no-pager --no-legend --plain 2>/dev/null | while read -r u ld act sub rest; do [ -n \"$u\" ] && echo \"@@U user unit $u $act $sub\"; done\n" +
+            "fi\n" +
+            "svct=$((svct + 1))\n" +
             "echo @@E\n" +
             "sleep 1\n" +
             "done\n";

@@ -6,6 +6,10 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.23)
 
+- **Remote Linux services (alive / dead):** Linux machines (such as Raspberry Pis) now list their
+  systemd services (both custom user/system services and running system daemons) as alive or dead
+  on dedicated Services cards, refreshing automatically every 5 seconds as services start, stop, or
+  get added.
 - **Sustained disk transfers stay "steady stream":** fixed a bug where a stall during the 10-second
   volume/adapter refresh or a single high-throughput cache spike made continuous file copies show as
   "short bursts · 1× 0.1 s". Volume and adapter refreshes now run off the 100 ms sampler loop,

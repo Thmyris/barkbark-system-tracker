@@ -966,6 +966,34 @@ static class TrackerTests
         Check("machines", "a Pi's power state reads plainly", MainForm.PiPower(0, out pc) == "ok" && MainForm.PiPower(0x50005, out pc) == "under-voltage" &&
               MainForm.PiPower(0x50000, out pc) == "low voltage earlier" && MainForm.PiPower(0x20000, out pc) == "throttled earlier", "");
 
+        // remote systemd services: alive/dead, custom + system deduplication, carry-forward, and live updates when new services appear
+        List<string> fSvc = Frame(104, 1500, 9700, 3100000, 1600000, 2000 + 4096, 4000 + 8192, 100 + 500);
+        fSvc.Add("@@UB");
+        fSvc.Add("@@U user custom calltracker.service active");
+        fSvc.Add("@@U user custom calltracker-panel.service inactive");
+        fSvc.Add("@@U sys custom zapret.service failed");
+        fSvc.Add("@@U user unit calltracker.service active running");
+        fSvc.Add("@@U sys unit nginx.service active running");
+        RemoteSample sSvc = parser.Add(fSvc, DateTime.Now);
+        bool svcOk = sSvc != null && sSvc.Services.Count == 4
+            && sSvc.Services[0].Name == "calltracker-panel" && !sSvc.Services[0].Alive && sSvc.Services[0].StatusText == "dead" && sSvc.Services[0].Custom
+            && sSvc.Services[1].Name == "zapret" && sSvc.Services[1].Failed && sSvc.Services[1].StatusText == "dead (failed)"
+            && sSvc.Services[2].Name == "calltracker" && sSvc.Services[2].Alive && sSvc.Services[2].StatusText == "alive" && sSvc.Services[2].Custom && sSvc.Services[2].SubState == "running"
+            && sSvc.Services[3].Name == "nginx" && sSvc.Services[3].Alive && !sSvc.Services[3].Custom;
+        Check("machines", "remote services parsed as alive/dead, deduplicated, dead first", svcOk, sSvc == null ? "null" : sSvc.Services.Count + " services");
+        // frame without @@UB carries forward the last service list
+        RemoteSample sCarry = parser.Add(Frame(105, 1600, 9800, 3200000, 1700000, 2000 + 4096, 4000 + 8192, 100 + 500), DateTime.Now);
+        Check("machines", "remote services carry forward between 5 s refreshes", sCarry != null && sCarry.Services.Count == 4, "");
+        // next @@UB frame picks up a brand-new service automatically
+        List<string> fNew = Frame(106, 1700, 9900, 3300000, 1800000, 2000 + 4096, 4000 + 8192, 100 + 500);
+        fNew.Add("@@UB");
+        fNew.Add("@@U user custom calltracker.service active");
+        fNew.Add("@@U user custom brandnewbot.service active");
+        RemoteSample sNew = parser.Add(fNew, DateTime.Now);
+        Check("machines", "a newly added remote service shows up automatically on the next refresh",
+              sNew != null && sNew.Services.Count == 2 && sNew.Services.Exists(delegate(RemoteService x) { return x.Name == "brandnewbot" && x.Alive; }),
+              sNew == null ? "null" : sNew.Services.Count + " services");
+
         string json = "{\"Self\":{\"HostName\":\"me\"},\"Peer\":{\"k1\":{\"HostName\":\"Box One\",\"DNSName\":\"box-one.tail1234.ts.net.\",\"OS\":\"linux\",\"Online\":true,\"TailscaleIPs\":[\"100.1.2.3\",\"fd7a::1\"],\"CurAddr\":\"192.168.1.9:41641\"}," +
                       "\"k3\":{\"HostName\":\"komodo\",\"DNSName\":\"komodo.tail1234.ts.net.\",\"OS\":\"linux\",\"Online\":true,\"TailscaleIPs\":[\"100.1.2.5\"],\"Tags\":[\"tag:admin\"],\"CurAddr\":\"192.168.1.9:54184\"}," +
                       "\"k2\":{\"HostName\":\"Phone\",\"DNSName\":\"phone.tail1234.ts.net.\",\"OS\":\"android\",\"Online\":false,\"TailscaleIPs\":[\"100.1.2.4\"],\"LastSeen\":\"2026-12-13T10:00:00Z\"}}}";
@@ -1027,6 +1055,24 @@ static class TrackerTests
             return true;
         });
         Check("machines", "each readable machine gets its system, disk and network cards", cardsOk, string.Join(", ", readable.ToArray()));
+        string svcSummary = Ui(delegate
+        {
+            foreach (string name in readable)
+            {
+                RemoteHost h;
+                if (!form.Remotes.TryGetValue(name, out h)) continue;
+                RemoteSample ls; lock (h) ls = h.Last;
+                if (ls != null && ls.Services.Count > 0)
+                {
+                    form.SelectMachine(name);
+                    bool hasCard = false;
+                    foreach (Card c in form.MachinesDash.Cards) if (c.Key == "m." + name + ".services") hasCard = true;
+                    if (hasCard) return name + ": " + ls.Services.Count + " services";
+                }
+            }
+            return "";
+        });
+        Check("machines", "real Linux machines report their systemd services on a Services card", svcSummary.Length > 0, svcSummary);
 
         // the ssh sessions end with the tracker
         List<int> sshPids = new List<int>();

@@ -1877,6 +1877,65 @@ namespace BarkBarkTracker
             net.Big = Rate(down);
             net.Empty = "No network adapters.";
             cards.Add(net);
+
+            if (s.Services.Count > 0)
+            {
+                List<RemoteService> featured = new List<RemoteService>(), system = new List<RemoteService>();
+                foreach (RemoteService svc in s.Services)
+                {
+                    if (svc.Custom || svc.Failed) featured.Add(svc);
+                    else system.Add(svc);
+                }
+                if (featured.Count > 0)
+                {
+                    int alive = 0, dead = 0;
+                    foreach (RemoteService svc in featured) { if (svc.Alive) alive++; else if (!svc.Transitioning) dead++; }
+                    Card sc = new Card
+                    {
+                        Key = "m." + h.Peer.Name + ".services",
+                        Title = "Services",
+                        Subtitle = h.Peer.Name + " · custom" + (system.Count > 0 ? " · +" + system.Count + " system" : ""),
+                        Accent = dead > 0 ? Theme.Bad : Theme.Good,
+                        Group = group + 3,
+                        Big = alive + "/" + featured.Count,
+                        BigNote = dead > 0 ? dead + " dead" : "alive"
+                    };
+                    foreach (RemoteService svc in featured)
+                    {
+                        Color col = svc.Alive ? Theme.Good : svc.Transitioning ? Theme.Warn : Theme.Bad;
+                        List<Span> sp = new List<Span>
+                        {
+                            new Span("● ", col, true),
+                            new Span(svc.Name + "  ", svc.Alive ? T : col, !svc.Alive),
+                            new Span(svc.StatusText, col, !svc.Alive)
+                        };
+                        if (svc.Scope == "user") sp.Add(new Span("  user", D));
+                        sc.Lines.Add(Line.Text(sp.ToArray()));
+                    }
+                    cards.Add(sc);
+                }
+                if (system.Count > 0)
+                {
+                    int sysAlive = 0, sysDead = 0;
+                    foreach (RemoteService svc in system) { if (svc.Alive) sysAlive++; else if (!svc.Transitioning) sysDead++; }
+                    Card sysc = new Card
+                    {
+                        Key = featured.Count > 0 ? "m." + h.Peer.Name + ".sysservices" : "m." + h.Peer.Name + ".services",
+                        Title = featured.Count > 0 ? "System services" : "Services",
+                        Subtitle = h.Peer.Name + " · systemd",
+                        Accent = sysDead > 0 ? Theme.Bad : Theme.Good,
+                        Group = group + 3,
+                        Big = sysAlive.ToString(CultureInfo.InvariantCulture),
+                        BigNote = sysDead > 0 ? sysDead + " dead" : "alive"
+                    };
+                    foreach (RemoteService svc in system)
+                    {
+                        Color col = svc.Alive ? Theme.Good : svc.Transitioning ? Theme.Warn : Theme.Bad;
+                        sysc.Facts.Add(new Fact(svc.Name, svc.StatusText, col));
+                    }
+                    cards.Add(sysc);
+                }
+            }
             return cards;
         }
 
