@@ -7,8 +7,8 @@ and check other machines over Tailscale.
 
 ![Overview with CPU, GPU, memory and network graphs and their per-app breakdowns](docs/overview.png)
 
-*Overview with sample readings. On the current branch, drag a header to swap cards.
-Each per-app breakdown moves with its card. This feature is newer than v0.24.*
+*Overview with sample readings. Drag a header to swap cards; each per-app breakdown
+moves with its card.*
 
 ## Which download do I need?
 
@@ -105,6 +105,6 @@ BarkBark suite assets directory specified by `BARKBARK_ASSETS`.
 
 ## Licensing
 
-The tracker has no open-source license for its original code yet. See
+Original source code is licensed under the [MIT License](LICENSE). See
 [third-party notices](THIRD-PARTY-NOTICES.txt) for the System Informer adaptations
 and the bundled libraries, including their licenses and source locations.
