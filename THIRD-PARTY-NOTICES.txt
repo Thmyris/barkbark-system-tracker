@@ -1,4 +1,4 @@
-BarkBark System Tracker uses these libraries, shipped unchanged next to BBSystemTracker.exe.
+BarkBark System Tracker includes the following adaptations and unmodified libraries.
 
 =====================================================================================
 Mozilla Public License 2.0 (https://mozilla.org/MPL/2.0/)
@@ -21,6 +21,12 @@ The same versions are on nuget.org as packages of the same names.
 =====================================================================================
 MIT License
 =====================================================================================
+
+  System Informer (graph and text rendering adapted in src/TrayIcons.cs)
+  phlib/graph.c and SystemInformer/notifico.c by wj32 and dmex
+  https://github.com/winsiderss/systeminformer/blob/master/LICENSE.txt
+  Copyright (c) 2022 Winsider Seminars & Solutions, Inc.
+  The MIT permission and warranty terms below apply to these adaptations.
 
   System.Buffers.dll 4.6.1, System.CodeDom.dll 10.0.2, System.Memory.dll 4.6.3,
   System.Numerics.Vectors.dll 4.6.1, System.Runtime.CompilerServices.Unsafe.dll 6.1.2,

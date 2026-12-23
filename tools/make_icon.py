@@ -14,7 +14,9 @@ import sys
 from PIL import Image, ImageDraw
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BRAND = os.environ.get('BARKBARK_ASSETS', r'C:\work\barkbark suite assets')
+BRAND = os.environ.get('BARKBARK_ASSETS')
+if not BRAND:
+    sys.exit("Set BARKBARK_ASSETS to the suite assets directory to regenerate the icon.")
 TILE = (225, 29, 72)   # rose-red #E11D48
 GLYPH = (255, 255, 255, 255)
 

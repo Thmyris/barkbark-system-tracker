@@ -73,7 +73,7 @@ same sensors the same way.
 
 ## Build and run
 
-Needs only Windows 10 (the .NET Framework compiler ships with it) and Python 3 for the first
+Needs 64-bit Windows 10 or newer with .NET Framework 4.8 and Python 3 for the first
 build, which fetches the libraries from nuget.org into `lib\`.
 
 ```
@@ -98,4 +98,13 @@ Plug and Play properties.
 ## Releases
 
 `release\make_release.bat` builds `BBSystemTracker-Setup.exe` and `BBSystemTracker-Portable.zip`
-and publishes them as a GitHub release (see the suite's `apps\README.md`).
+and publishes them as a GitHub release after confirmation.
+
+The build uses the checked-in icon. Regenerating it requires Pillow and the separate
+BarkBark suite assets directory specified by `BARKBARK_ASSETS`.
+
+## Licensing
+
+The tracker has no open-source license for its original code yet. See
+[third-party notices](THIRD-PARTY-NOTICES.txt) for the System Informer adaptations
+and the bundled libraries, including their licenses and source locations.
