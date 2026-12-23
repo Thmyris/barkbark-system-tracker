@@ -189,7 +189,9 @@ namespace BarkBarkTracker
 
         public void SetCards(List<Card> list)
         {
+            CancelMove();
             cards = list;
+            layoutGroups = null;
             Relayout();
             Invalidate();
         }
@@ -229,11 +231,125 @@ namespace BarkBarkTracker
             return null;
         }
 
+        // Keep the sensor list in its original order. Only the local Overview swaps slots.
+        internal string OverviewOrder;
+        internal event Action<string> OrderChanged;
+        string moving, target;
+        Rectangle dragThreshold;
+        bool dragging;
+        System.Windows.Forms.Timer scrollTimer;
+
+        void ScrollWhileDragging(object sender, EventArgs e)
+        {
+            ScrollableControl page = Parent as ScrollableControl;
+            if (page == null || !page.VerticalScroll.Visible) return;
+            Point p = page.PointToClient(MousePosition);
+            if (!page.ClientRectangle.Contains(p)) return;
+            int step = p.Y < Z(24) ? -Z(16) : p.Y >= page.ClientSize.Height - Z(24) ? Z(16) : 0;
+            if (step == 0) return;
+            Point pos = page.AutoScrollPosition;
+            page.AutoScrollPosition = new Point(-pos.X, Math.Max(0, -pos.Y + step));
+            target = HitUnit(PointToClient(MousePosition), false);
+            Invalidate();
+        }
+
+        static string Unit(Card c)
+        {
+            switch (c.Key)
+            {
+                case "cpuapps": return "cpu";
+                case "memapps": return "ram";
+                case "vramapps": return "gpu0";
+                case "ioapps": return "disk";
+                case "netapps": return "net";
+                default: return c.Key;
+            }
+        }
+
+        string HitUnit(Point p, bool header)
+        {
+            if (OverviewOrder == null) return null;
+            for (int i = 0; i < boxes.Count; i++)
+                if (boxes[i].Contains(p) && (!header || p.Y < boxes[i].Top + HeaderH))
+                    return Unit(cards[i]);
+            return null;
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            moving = HitUnit(e.Location, true);
+            if (moving == null) return;
+            Size s = SystemInformation.DragSize;
+            dragThreshold = new Rectangle(e.X - s.Width / 2, e.Y - s.Height / 2, s.Width, s.Height);
+            Capture = true;
+        }
+
+        void CancelMove()
+        {
+            if (moving == null) return;
+            if (scrollTimer != null) { scrollTimer.Dispose(); scrollTimer = null; }
+            moving = target = null;
+            dragging = false;
+            Capture = false;
+            Cursor = Cursors.Default;
+            Invalidate();
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (!Capture) CancelMove();
+        }
+
+        internal void SetOrder(string order)
+        {
+            OverviewOrder = order;
+            layoutGroups = null;
+            Relayout();
+            Invalidate();
+            if (OrderChanged != null) OrderChanged(order);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (moving == null || e.Button != MouseButtons.Left) { base.OnMouseUp(e); return; }
+            string from = moving, to = dragging ? HitUnit(e.Location, false) : null;
+            CancelMove();
+            if (to == null || to == from) return;
+            List<string> order = new List<string>();
+            foreach (List<int> group in Groups())
+                foreach (int i in group)
+                    if (!order.Contains(Unit(cards[i]))) order.Add(Unit(cards[i]));
+            int a = order.IndexOf(from), b = order.IndexOf(to);
+            order[a] = to;
+            order[b] = from;
+            SetOrder(string.Join(",", order.ToArray()));
+        }
+
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
+            if (moving != null && (dragging || !dragThreshold.Contains(e.Location)))
+            {
+                if (!dragging)
+                {
+                    dragging = true;
+                    scrollTimer = new System.Windows.Forms.Timer { Interval = 40 };
+                    scrollTimer.Tick += ScrollWhileDragging;
+                    scrollTimer.Start();
+                }
+                SetHover(null);
+                string next = HitUnit(e.Location, false);
+                if (next != target) Invalidate();
+                target = next;
+                Cursor = target == null ? Cursors.No : Cursors.SizeAll;
+                return;
+            }
             Meter m = MeterAt(e.Location);
-            Cursor want = m != null && m.Tag != null ? Cursors.Hand : Cursors.Default;
+            Cursor want = HitUnit(e.Location, true) != null ? Cursors.SizeAll :
+                m != null && m.Tag != null ? Cursors.Hand : Cursors.Default;
             if (Cursor != want) Cursor = want;
             SetHover(e.Location);
         }
@@ -402,8 +518,10 @@ namespace BarkBarkTracker
         public int ColumnCount { get { int c = 0; foreach (Rectangle r in boxes) if (!r.IsEmpty && r.Y == Pad) c++; return c; } }
 
         // Each group's cards, in order of first appearance.
+        List<List<int>> layoutGroups;
         List<List<int>> Groups()
         {
+            if (layoutGroups != null) return layoutGroups;
             List<int> order = new List<int>();
             Dictionary<int, List<int>> groups = new Dictionary<int, List<int>>();
             for (int k = 0; k < cards.Count; k++)
@@ -412,7 +530,35 @@ namespace BarkBarkTracker
                 if (!groups.TryGetValue(cards[k].Group, out g)) { groups[cards[k].Group] = g = new List<int>(); order.Add(cards[k].Group); }
                 g.Add(k);
             }
-            return order.ConvertAll(delegate(int o) { return groups[o]; });
+            List<List<int>> result = order.ConvertAll(delegate(int o) { return groups[o]; });
+            if (string.IsNullOrEmpty(OverviewOrder)) return layoutGroups = result;
+
+            // Preserve the default number of units in each column group. Missing devices
+            // are skipped and newly detected devices take their default slots.
+            Dictionary<string, List<int>> units = new Dictionary<string, List<int>>();
+            List<List<string>> slots = new List<List<string>>();
+            foreach (List<int> group in result)
+            {
+                List<string> row = new List<string>();
+                slots.Add(row);
+                foreach (int i in group)
+                {
+                    string key = Unit(cards[i]);
+                    if (!units.ContainsKey(key)) { units[key] = new List<int>(); row.Add(key); }
+                    units[key].Add(i);
+                }
+            }
+            List<string> saved = new List<string>();
+            foreach (string key in OverviewOrder.Split(','))
+                if (units.ContainsKey(key) && !saved.Contains(key)) saved.Add(key);
+            int next = 0;
+            for (int j = 0; j < result.Count; j++)
+            {
+                result[j].Clear();
+                foreach (string key in slots[j])
+                    result[j].AddRange(units[saved.Contains(key) ? saved[next++] : key]);
+            }
+            return layoutGroups = result;
         }
 
         // Lays the cards out for a width at the current zoom: their boxes (when at is given), the
@@ -439,7 +585,8 @@ namespace BarkBarkTracker
                     for (int i = 0; i < g.Count; i++)
                     {
                         int h = HeightOf(cards[g[i]], cw);
-                        bool attach = i > 0 && cards[g[i]].Key != null && cards[g[i]].Key.EndsWith("apps", StringComparison.Ordinal);
+                        bool attach = i > 0 && cards[g[i]].Key != null && cards[g[i]].Key.EndsWith("apps", StringComparison.Ordinal)
+                            && Unit(cards[g[i]]) == Unit(cards[g[i - 1]]);
                         if (attach) { units[units.Count - 1].Add(g[i]); unitH[unitH.Count - 1] += h + pad; }
                         else { units.Add(new List<int> { g[i] }); unitH.Add(h); }
                     }
@@ -536,6 +683,15 @@ namespace BarkBarkTracker
             for (int i = 0; i < cards.Count && i < boxes.Count; i++)
                 if (boxes[i].IntersectsWith(e.ClipRectangle)) Draw(g, cards[i], boxes[i]);
             DrawHover(g);
+            if (dragging)
+                for (int i = 0; i < boxes.Count; i++)
+                {
+                    string key = Unit(cards[i]);
+                    if (key != moving && key != target) continue;
+                    Rectangle r = Rectangle.Inflate(boxes[i], -1, -1);
+                    using (Pen pen = new Pen(key == moving ? Theme.SubText : Theme.Text, Z(2)))
+                        g.DrawRectangle(pen, r);
+                }
         }
 
         const TextFormatFlags Plain = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
@@ -549,6 +705,13 @@ namespace BarkBarkTracker
 
             int x = r.X + Inset, w = r.Width - 2 * Inset;
             // title bar: TITLE  subtitle ............ big note
+            if (OverviewOrder != null)
+            {
+                using (Brush grip = new SolidBrush(Theme.SubText))
+                    for (int i = 0; i < 6; i++)
+                        g.FillRectangle(grip, x + Z(i % 2 * 4), r.Y + HeaderH / 2 + Z(i / 2 * 4 - 5), Z(2), Z(2));
+                x += Z(12);
+            }
             int ty = r.Y + (HeaderH - TextRenderer.MeasureText(g, "X", titleFont, Size.Empty, Plain).Height) / 2;
             Size bigSize = c.Big.Length > 0 ? TextRenderer.MeasureText(g, c.Big, bigFont, Size.Empty, Plain) : Size.Empty;
             Size noteSize = c.Big.Length > 0 && c.BigNote.Length > 0 ? TextRenderer.MeasureText(g, " " + c.BigNote, subFont, Size.Empty, Plain) : Size.Empty;

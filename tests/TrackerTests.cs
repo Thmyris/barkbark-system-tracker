@@ -92,6 +92,7 @@ static class TrackerTests
             Step("machines", TestMachines);
             Step("share", TestShare);
             Step("hover", TestHover);
+            Step("reorder", TestReorder);
             Step("pages", TestPages);
             Step("small window", TestSmallWindow);
             Step("updates", TestUpdates);
@@ -1089,6 +1090,46 @@ static class TrackerTests
     }
 
     // Mousing over a graph, an activity strip or the per-core bars shows what is there.
+    static void TestReorder()
+    {
+        Ui(delegate
+        {
+            using (Dashboard d = new Dashboard { Width = 1600, OverviewOrder = "" })
+            {
+                Card cpu = new Card { Key = "cpu" }, apps = new Card { Key = "cpuapps" };
+                Card disk = new Card { Key = "disk", Group = 1 }, io = new Card { Key = "ioapps", Group = 1 };
+                List<Card> list = new List<Card> { cpu, apps, disk, io };
+                d.SetCards(list);
+                Action<string, Card> mouse = delegate(string name, Card c)
+                {
+                    Rectangle r = d.BoxOf(c);
+                    typeof(Dashboard).GetMethod("OnMouse" + name, System.Reflection.BindingFlags.NonPublic |
+                        System.Reflection.BindingFlags.Instance).Invoke(d, new object[] {
+                            new MouseEventArgs(MouseButtons.Left, 1, r.X + 4, r.Y + 4, 0) });
+                };
+                mouse("Down", apps);
+                mouse("Move", disk);
+                mouse("Up", disk);
+                Check("reorder", "dragging the breakdown swaps both pairs", d.OverviewOrder == "disk,cpu" &&
+                    d.BoxOf(disk).X < d.BoxOf(cpu).X && d.BoxOf(io).X == d.BoxOf(disk).X &&
+                    d.BoxOf(apps).X == d.BoxOf(cpu).X, d.OverviewOrder);
+                d.Width = 400;
+                d.SetCards(list);
+                Check("reorder", "one column retains the saved pairs", d.BoxOf(disk).Bottom < d.BoxOf(io).Y &&
+                    d.BoxOf(io).Bottom < d.BoxOf(cpu).Y && d.BoxOf(cpu).Bottom < d.BoxOf(apps).Y, "");
+                d.SetOrder("");
+                Check("reorder", "reset restores the default order", d.BoxOf(cpu).Y < d.BoxOf(disk).Y, "");
+                mouse("Down", disk);
+                mouse("Move", apps);
+                d.Capture = false;
+                mouse("Up", apps);
+                Check("reorder", "losing capture cancels the move", d.OverviewOrder == "", "");
+                d.SetOrder("disk,missing,cpu");
+                Check("reorder", "saved order tolerates absent hardware", d.BoxOf(io).Bottom < d.BoxOf(cpu).Y, "");
+            }
+        });
+    }
+
     static void TestHover()
     {
         Ui(delegate { form.Size = new Size(1920, 1040); form.SelectMachine(""); SelectTab(0); });

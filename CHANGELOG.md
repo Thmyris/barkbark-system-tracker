@@ -6,6 +6,10 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.24)
 
+- **Rearrange Overview:** Drag one card's header onto another to swap their positions.
+  Each "by app" breakdown follows its main card. The tracker remembers your layout.
+  Choose Options > Reset overview layout to restore the original order.
+
 ## v0.24 (2026-12-23)
 
 - **Clearer downloads:** Windows x64 installer and portable ZIP labels, plus a bundled setup guide for Windows sharing and Linux monitoring.

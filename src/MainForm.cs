@@ -91,7 +91,12 @@ namespace BarkBarkTracker
             header.Machines = machineBar;
             machineBar.Picked += SelectMachine;
 
-            Dash = new Dashboard { Location = Point.Empty };
+            Dash = new Dashboard { Location = Point.Empty, OverviewOrder = Settings.Get("overview.order") ?? "" };
+            Dash.OrderChanged += delegate(string order)
+            {
+                Settings.Set("overview.order", order);
+                FitDashboard();
+            };
             overviewPage = new DoubleBufferedPanel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Theme.Back };
             overviewPage.Controls.Add(Dash);
             overviewPage.Resize += delegate { FitDashboard(); };
@@ -2113,6 +2118,8 @@ namespace BarkBarkTracker
             ZoomFitItem = new ToolStripMenuItem("Fit overview to window", null, delegate { SetZoom(null); }) { Checked = ZoomFits, ForeColor = Theme.Text };
             ZoomFitItem.ToolTipText = "Ctrl + mouse wheel or Ctrl +/- to zoom. Ctrl+0 fits again.";
             optionsMenu.Items.Add(ZoomFitItem);
+            optionsMenu.Items.Add(new ToolStripMenuItem("Reset overview layout", null,
+                delegate { Dash.SetOrder(""); }) { ForeColor = Theme.Text });
             ShareItem = new ToolStripMenuItem("Share over Tailscale", null, delegate { SetShare(share == null, true); }) { ForeColor = Theme.Text };
             ShareItem.ToolTipText = "Lets your own devices on Tailscale see this PC's Overview.";
             optionsMenu.Items.Add(ShareItem);
