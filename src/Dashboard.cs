@@ -724,6 +724,8 @@ namespace BarkBarkTracker
             if (c.Subtitle.Length > 0 && x + ts.Width + Z(8) < right)
                 TextRenderer.DrawText(g, c.Subtitle, subFont, new Rectangle(x + ts.Width + Z(8), ty + 1, right - x - ts.Width - Z(8), ts.Height), Theme.SubText,
                                       Plain | TextFormatFlags.EndEllipsis);
+            // Only the header needs space for the grip. Match the graph and meter hit boxes.
+            x = r.X + Inset;
             int y = r.Y + HeaderH + Z(4);
 
             if (c.Graph != null)

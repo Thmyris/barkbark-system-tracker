@@ -6,6 +6,8 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.24)
 
+- **Overview alignment:** Graphs and app rows stay inside their cards and line up with hover targets.
+
 - **Rearrange Overview:** Drag one card's header onto another to swap their positions.
   Each "by app" breakdown follows its main card. The tracker remembers your layout.
   Choose Options > Reset overview layout to restore the original order.
