@@ -1,0 +1,43 @@
+BarkBark System Tracker - setup guide
+
+ONE WINDOWS PC
+Run BBSystemTracker-Setup.exe on 64-bit Windows. Choose PawnIO if offered
+for additional readings such as CPU temperature. Alternatively, extract
+the entire portable ZIP and run BBSystemTracker.exe. Both run as admin.
+You can monitor this PC without setting up any network sharing.
+
+ANOTHER WINDOWS PC
+1. Run Tailscale on both PCs under the same Tailscale account. Each
+   person should use their own account for their own set of machines.
+2. Run BarkBark on both. On the PC you want to see, enable Options >
+   Share over Tailscale. On the viewer, select the PC in the top bar.
+   The viewer can leave sharing off. For two-way viewing, enable both.
+3. For background use, enable Start with Windows and Minimize to tray,
+   then minimize the app. It starts at sign-in. Exiting or signing out
+   stops sharing. This is the desktop app, not a Windows service.
+4. If unavailable, check the sender's sharing menu and that your tailnet
+   rules allow TCP 47561 between the PCs. No public port forwarding is
+   needed. Only the Overview is shared.
+
+LINUX OR RASPBERRY PI AS A MONITORED HOST
+1. Run Tailscale on the host and Windows viewer. Make sure the host is
+   visible in "tailscale status" on Windows. Allow SSH over the tailnet
+   (TCP 22). There is no BarkBark Linux installer or service to start.
+2. Use Windows OpenSSH with a non-interactive login. For a custom user,
+   add an entry to %USERPROFILE%\.ssh\config like this, replacing the
+   name, address and user with your own. Match the Tailscale device name.
+
+   Host my-pi
+       HostName 100.101.102.103
+       User alex
+
+3. Verify the host key on first connection with "ssh my-pi". Then test
+   "ssh -o BatchMode=yes my-pi uptime" without a password prompt.
+4. Open the Windows tracker and select the host in the top bar. The app
+   checks online Linux peers automatically using your SSH configuration
+   and available logins. Sharing on the viewer can remain off.
+5. A temporary shell reads Linux counters while connected. On systemd
+   hosts, Services includes custom system and login-user units, including
+   stopped ones, plus running, failed and transitioning units. Other
+   inactive distribution units are omitted. Alive means systemd reports
+   the unit active. It does not guarantee the application responds.

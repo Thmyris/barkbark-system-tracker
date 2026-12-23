@@ -6,6 +6,7 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.23)
 
+- **Clearer downloads:** Windows x64 installer and portable ZIP labels, plus a bundled setup guide for Windows sharing and Linux monitoring.
 - **Remote Linux services (alive / dead):** Linux machines (such as Raspberry Pis) now list their
   systemd services (both custom user/system services and running system daemons) as alive or dead
   on dedicated Services cards, refreshing automatically every 5 seconds as services start, stop, or

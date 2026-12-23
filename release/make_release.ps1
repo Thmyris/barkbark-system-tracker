@@ -22,7 +22,7 @@ $App = @{
     # Run in the project root by cmd; builds what Files names.
     Build          = 'powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1'
     # What ships, relative to the project root ("folder\*" for a folder's contents).
-    Files          = @('bin\BBSystemTracker.exe', 'bin\*.dll', 'THIRD-PARTY-NOTICES.txt')
+    Files          = @('bin\BBSystemTracker.exe', 'bin\*.dll', 'THIRD-PARTY-NOTICES.txt', 'SETUP.txt')
 }
 
 $root = Split-Path $PSScriptRoot -Parent
@@ -59,7 +59,7 @@ Get-ChildItem $out | ForEach-Object { "  {0}  ({1:N0} KB)" -f $_.Name, ($_.Lengt
 
 "[4/4] Publishing..."
 if ($NoPublish) { 'Not published (-NoPublish).'; return }
-$changelog = Get-Content (Join-Path $root 'CHANGELOG.md') -Raw
+$changelog = Get-Content (Join-Path $root 'CHANGELOG.md') -Raw -Encoding UTF8
 $m = [regex]::Match($changelog, "(?ms)^## v?$([regex]::Escape($version))(?=[ \t\r\n])[^\r\n]*\r?\n(.*?)(?=^## |\z)")
 if (-not $m.Success) { throw "CHANGELOG.md has no '## v$version' section for the release notes." }
 $notes = Join-Path $out 'notes.md'
@@ -80,7 +80,9 @@ if (-not $Publish) {
     $answer = Read-Host "Publish $tag to GitHub ($($App.Repo)) now? (y/n)"
     if ($answer -notmatch '^(y|yes)$') { 'Not published.'; return }
 }
-& gh release create $tag (Join-Path $out "$($App.Short)-Setup.exe") (Join-Path $out "$($App.Short)-Portable.zip") `
+& gh release create $tag (Join-Path $out "$($App.Short)-Setup.exe#Windows x64 installer (recommended)") `
+    (Join-Path $out "$($App.Short)-Portable.zip#Windows x64 portable ZIP") `
+    (Join-Path $root 'SETUP.txt#Windows and Linux - setup guide') `
     --repo $App.Repo --target $head --title "$tag" --notes-file $notes
 if ($LASTEXITCODE -ne 0) { throw 'gh release create failed.' }
 "Published $tag. Running copies find it within a day, or at once with Check for updates."

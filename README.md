@@ -5,6 +5,35 @@
 Part of the BarkBark suite (`C:\work\barkbark suite assets`): its app standard (`apps\README.md`)
 and hidden-test rules (`apps\testing\README.md`) apply here.
 
+## Which download do I need?
+
+| Goal | Download or setup |
+|---|---|
+| View this PC or monitor other machines | [Windows x64 installer](https://github.com/Thmyris/barkbark-system-tracker/releases/latest/download/BBSystemTracker-Setup.exe) (recommended). Accept the PawnIO option for additional sensors. |
+| Run the same Windows app without installing it | [Windows x64 portable ZIP](https://github.com/Thmyris/barkbark-system-tracker/releases/latest/download/BBSystemTracker-Portable.zip). Extract the entire folder and run `BBSystemTracker.exe`. |
+| Share a Windows PC in the background | Use either Windows download. Enable **Options > Share over Tailscale** on that PC. There is no standalone Windows service. |
+| Monitor Linux or Raspberry Pi OS | No BarkBark download. The Windows app reads the machine over SSH. There is no Linux desktop app or daemon. |
+
+Both Windows packages require administrator rights at runtime. Local monitoring works without Tailscale.
+See the [setup guide](SETUP.txt) for connection checks and how to run in the tray.
+
+## How remote monitoring works
+
+Each Windows viewer discovers peers through its local Tailscale client and polls them directly.
+No central BarkBark server collects readings. Each viewer makes its own connections, including
+to online peers you have not selected yet.
+
+- **Windows** shares only its Overview, by request, on its Tailscale IP (TCP 47561).
+  Sharing starts off. The sender checks the requesting device's Tailscale user ID against
+  its own. Being on the same tailnet alone is insufficient. Enable sharing on both PCs
+  only if each should see the other. Exiting the sender stops sharing.
+- **Linux** uses the viewer's SSH access instead. The viewer runs a temporary shell loop
+  over SSH to read hardware counters about once a second and systemd states about every
+  five seconds. Service state alone cannot tell you if an application is responding correctly.
+  The Internet health watchdog runs on Windows.
+
+## Features
+
 A Windows app that shows what the PC is doing, in one window:
 
 - **Overview:** CPU load, temperature, clock and power; every graphics card's load, temperatures
@@ -57,5 +86,4 @@ Plug and Play properties.
 ## Releases
 
 `release\make_release.bat` builds `BBSystemTracker-Setup.exe` and `BBSystemTracker-Portable.zip`
-and publishes them as a GitHub release (see the suite's `apps\README.md`). A portable copy can't
-swap its own files yet (the exe and its libraries), so its update offer opens the release page.
+and publishes them as a GitHub release (see the suite's `apps\README.md`).
