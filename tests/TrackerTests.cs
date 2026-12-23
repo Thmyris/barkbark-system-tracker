@@ -641,16 +641,22 @@ static class TrackerTests
         Check("apps", "overview: top 3 video memory", overview[2].StartsWith("chrome.exe  ×31 620 MB, dwm.exe 300 MB, Discord.exe") && overview[2].Split(',').Length == 3, overview[2]);
         Check("alerts", "an app over the limit shows the alert, and the log says so", shown.Count == 1 && shown[0].App == "steam.exe" &&
               Ui(delegate { return LogText(); }).Contains("Bandwidth alert|steam.exe"), shown.Count + " shown");
-        string firstRow = Ui(delegate { return form.AppGrid.Rows.Count > 0 ? form.AppGrid.Rows[0].Cells[0].Value as string : ""; });
-        Check("apps", "Apps page: the busiest app first", firstRow == "steam.exe" && Ui(delegate { return form.AppGrid.Rows.Count; }) == 5, firstRow);
-        Ui(delegate { typeof(MainForm).GetMethod("SortApps", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(form, new object[] { 7 }); });
-        firstRow = Ui(delegate { return form.AppGrid.Rows[0].Cells[0].Value as string; });
-        Check("apps", "sorting by memory puts the largest first", firstRow == "chrome.exe", firstRow);
-        string vramCell = Ui(delegate
+        string firstRow = "", memFirstRow = "", vramCell = "";
+        int rowCount = 0;
+        Ui(delegate
         {
-            foreach (DataGridViewRow r in form.AppGrid.Rows) if ((string)r.Cells[0].Value == "dwm.exe") return r.Cells[8].Value as string;
-            return "";
+            // Keep synthetic Apps assertions in one UI turn so a live ProcessMonitor tick cannot overwrite AppGrid mid-check.
+            form.OnApps(fake);
+            SelectTab(3);
+            rowCount = form.AppGrid.Rows.Count;
+            firstRow = rowCount > 0 ? form.AppGrid.Rows[0].Cells[0].Value as string : "";
+            typeof(MainForm).GetMethod("SortApps", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Invoke(form, new object[] { 7 });
+            memFirstRow = form.AppGrid.Rows.Count > 0 ? form.AppGrid.Rows[0].Cells[0].Value as string : "";
+            foreach (DataGridViewRow r in form.AppGrid.Rows) if ((string)r.Cells[0].Value == "dwm.exe") { vramCell = r.Cells[8].Value as string; break; }
+            SelectTab(0);
         });
+        Check("apps", "Apps page: the busiest app first", firstRow == "steam.exe" && rowCount == 5, firstRow);
+        Check("apps", "sorting by memory puts the largest first", memFirstRow == "chrome.exe", memFirstRow);
         Check("apps", "Apps page shows video memory", vramCell == "300 MB", vramCell);
 
         // ranking by the last three minutes, recent seconds weighing most
