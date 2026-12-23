@@ -4,7 +4,9 @@ What changed in each release. Newest first. "Unreleased" is everything
 since the last release; it becomes the next version's notes (which the
 app's update box shows as "What's new").
 
-## Unreleased (since v0.23)
+## Unreleased (since v0.24)
+
+## v0.24 (2026-12-23)
 
 - **Clearer downloads:** Windows x64 installer and portable ZIP labels, plus a bundled setup guide for Windows sharing and Linux monitoring.
 - **Remote Linux services (alive / dead):** Linux machines (such as Raspberry Pis) now list their
