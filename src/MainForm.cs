@@ -2363,15 +2363,15 @@ namespace BarkBarkTracker
             Updater.Asset a = r.Find(Updater.SetupAsset);
             if (a == null) { Tell("Version " + r.Version + " has no " + Updater.SetupAsset + " to download."); return; }
             updateBusy = true;
-            string folder = Updater.UpdateFolder;
+            string folder = Path.Combine(Updater.UpdateFolder, Guid.NewGuid().ToString("N"));
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
                 MethodInvoker done;
                 try
                 {
-                    if (Directory.Exists(folder)) Directory.Delete(folder, true);
-                    string path = Updater.Download(a, folder, null);
-                    done = delegate { InstallUpdate(r, folder, path); };
+                    string hash;
+                    string path = Updater.DownloadSetup(r, folder, out hash);
+                    done = delegate { InstallUpdate(r, folder, path, hash); };
                 }
                 catch (Exception ex)
                 {
@@ -2381,7 +2381,7 @@ namespace BarkBarkTracker
             });
         }
 
-        void InstallUpdate(Updater.Release r, string folder, string setup)
+        void InstallUpdate(Updater.Release r, string folder, string setup, string hash)
         {
             updateBusy = false;
             if (!Confirm("Version " + r.Version + " is downloaded.\n\nThe tracker will close, update itself and start again."))
@@ -2392,7 +2392,7 @@ namespace BarkBarkTracker
             try
             {
                 string script = Path.Combine(folder, "update.ps1");
-                File.WriteAllText(script, Updater.HelperScript(Process.GetCurrentProcess().Id, UpdateAppDir, setup, null, r.Version, RelaunchAfterUpdate, HelperVisible),
+                File.WriteAllText(script, Updater.HelperScript(Process.GetCurrentProcess().Id, UpdateAppDir, setup, null, r.Version, RelaunchAfterUpdate, HelperVisible, hash),
                                   new System.Text.UTF8Encoding(true));
                 RunHelper(script);
             }

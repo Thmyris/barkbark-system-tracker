@@ -56,8 +56,8 @@ Type: filesandordirs; Name: "{app}\_internal"
 [Files]
 ; The exe by name, so a build without it fails here instead of making an empty installer (Inno
 ; Setup lets a wildcard match nothing); then everything else that was staged.
-Source: "out\stage\BBSystemTracker\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "out\stage\BBSystemTracker\*"; Excludes: "{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "{#StageDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\*"; Excludes: "{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -112,7 +112,7 @@ end;
 // isn't installed, the Tasks page offers it: its official setup is downloaded from its GitHub
 // release and run with -install (its own window; Windows asks for admin rights).
 const
-  PawnIoUrl = 'https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe';
+  PawnIoUrl = 'https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe';
 
 var
   PawnIoPage: TDownloadWizardPage;
@@ -140,7 +140,7 @@ begin
   if (CurPageID = wpReady) and WizardIsTaskSelected('pawnio') then
   begin
     PawnIoPage.Clear;
-    PawnIoPage.Add(PawnIoUrl, 'PawnIO_setup.exe', '');
+    PawnIoPage.Add(PawnIoUrl, 'PawnIO_setup.exe', '1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032');
     PawnIoPage.Show;
     try
       try

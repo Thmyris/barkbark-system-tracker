@@ -31,6 +31,20 @@ static class TrackerTests
         AppDomain.CurrentDomain.AssemblyResolve += Program.ResolveFromAppDir;
         outDir = Path.GetFullPath(args.Length > 0 ? args[0] : "out");
         Directory.CreateDirectory(outDir);
+        if (args.Length == 2 && args[1] == "--offline")
+        {
+            QuietWindows.Install();
+            try
+            {
+                TestFormats();
+                TestUpdateIntegrity();
+                CheckReorder();
+            }
+            catch (Exception ex) { Check("offline", "test exception", false, ex.ToString()); }
+            Line("SUMMARY failures=" + failures);
+            Save();
+            return failures;
+        }
         // A watchdog: a hung test must not stay around.
         new Thread(delegate() { Thread.Sleep(180000); Line("FAIL watchdog: tests took over 3 minutes"); Save(); Environment.Exit(99); }) { IsBackground = true }.Start();
         return Run();
@@ -344,8 +358,40 @@ static class TrackerTests
         Ui(delegate { form.Size = new Size(1180, 780); });
     }
 
+    static void TestUpdateIntegrity()
+    {
+        using (Stream key = typeof(Updater).Assembly.GetManifestResourceStream("UpdatePublicKey"))
+            Check("integrity", "verification key embedded", key != null && key.Length > 0, "");
+        string path = Path.Combine(outDir, "update-test.bin");
+        byte[] data = Encoding.UTF8.GetBytes("sample payload");
+        File.WriteAllBytes(path, data);
+        using (var rsa = new System.Security.Cryptography.RSACryptoServiceProvider(2048))
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+        {
+            rsa.PersistKeyInCsp = false;
+            string key = rsa.ToXmlString(false);
+            string hash = BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "");
+            byte[] signature = rsa.SignData(Encoding.UTF8.GetBytes("v9.9\n" + Updater.SetupAsset + "\n" + hash), "SHA256");
+            Check("integrity", "signed installer accepted", Updater.VerifyUpdate(path, "v9.9", Updater.SetupAsset, signature, key) == hash, "");
+            foreach (string change in new[] { "version", "filename", "contents" })
+            {
+                bool rejected = false;
+                if (change == "contents") { data[0]++; File.WriteAllBytes(path, data); }
+                try { Updater.VerifyUpdate(path, change == "version" ? "v9.8" : "v9.9",
+                    change == "filename" ? Updater.PortableAsset : Updater.SetupAsset, signature, key); }
+                catch (IOException) { rejected = true; }
+                Check("integrity", "rejects changed " + change, rejected, "");
+            }
+        }
+        bool missing = false;
+        try { string hash; Updater.DownloadSetup(new Updater.Release(), outDir, out hash); }
+        catch (IOException) { missing = true; }
+        Check("integrity", "unsigned release rejected", missing, "");
+    }
+
     static void TestUpdates()
     {
+        TestUpdateIntegrity();
         using (FakeGitHub gh = new FakeGitHub())
         {
             gh.RequireToken = false;
@@ -1090,10 +1136,10 @@ static class TrackerTests
     }
 
     // Mousing over a graph, an activity strip or the per-core bars shows what is there.
-    static void TestReorder()
+    static void TestReorder() { Ui(CheckReorder); }
+
+    static void CheckReorder()
     {
-        Ui(delegate
-        {
             using (Dashboard d = new Dashboard { Width = 1600, OverviewOrder = "" })
             {
                 Card cpu = new Card { Key = "cpu" }, apps = new Card { Key = "cpuapps" };
@@ -1127,7 +1173,6 @@ static class TrackerTests
                 d.SetOrder("disk,missing,cpu");
                 Check("reorder", "saved order tolerates absent hardware", d.BoxOf(io).Bottom < d.BoxOf(cpu).Y, "");
             }
-        });
     }
 
     static void TestHover()

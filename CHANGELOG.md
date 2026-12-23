@@ -6,6 +6,9 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.24)
 
+- **Verified updates:** The installed tracker checks a signed installer before updating.
+  Setup also verifies the optional PawnIO driver download.
+
 - **Overview alignment:** Graphs and app rows stay inside their cards and line up with hover targets.
 
 - **Rearrange Overview:** Drag one card's header onto another to swap their positions.

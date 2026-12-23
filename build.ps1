@@ -50,8 +50,7 @@ $app = @('App.cs', 'Program.cs', 'Native.cs', 'Theme.cs', 'Settings.cs', 'Sensor
 $refs = @('/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.Web.Extensions.dll',
           '/r:System.IO.Compression.dll', '/r:System.IO.Compression.FileSystem.dll', "/r:$lib\LibreHardwareMonitorLib.dll")
 $icon = Join-Path $root 'assets\app.ico'
-$iconArg = @()
-if (Test-Path $icon) { $iconArg = @("/win32icon:$icon") }
+$iconArg = @("/win32icon:$icon", "/resource:$root\release\update-public.xml,UpdatePublicKey")
 
 # A running copy keeps its exe locked, but a locked file can still be renamed: move it aside.
 Get-ChildItem $bin -Filter "$exeName.old-*.exe" | ForEach-Object { Remove-Item $_.FullName -ErrorAction SilentlyContinue }
@@ -72,7 +71,7 @@ if ($Debug) { $buildLock.ReleaseMutex(); $buildLock.Dispose() }
 
 if ($Tests) {
     $t = Join-Path $root 'tests'
-    & $csc /nologo /target:winexe /platform:x64 $refs "/win32manifest:$t\test.manifest" "/out:$bin\TrackerTests.exe" /main:TrackerTests $app "$t\QuietWindows.cs" "$t\FakeGitHub.cs" "$t\TrackerTests.cs"
+    & $csc /nologo /target:winexe /platform:x64 $refs $iconArg "/win32manifest:$t\test.manifest" "/out:$bin\TrackerTests.exe" /main:TrackerTests $app "$t\QuietWindows.cs" "$t\FakeGitHub.cs" "$t\TrackerTests.cs"
     if ($LASTEXITCODE -ne 0) { throw 'csc failed building TrackerTests.exe' }
     & $csc /nologo /target:exe /platform:x64 "/r:$lib\LibreHardwareMonitorLib.dll" "/out:$bin\SensorProbe.exe" "$t\SensorProbe.cs"
     if ($LASTEXITCODE -ne 0) { throw 'csc failed building SensorProbe.exe' }

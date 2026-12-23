@@ -9,6 +9,8 @@
 # Made by new_app_release.py; edit the settings below when the app changes.
 param([switch]$Publish, [switch]$NoPublish)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'sign.ps1')
+if ($Publish -and $NoPublish) { throw 'Choose either -Publish or -NoPublish.' }
 
 # ---- the app ----
 $App = @{
@@ -27,6 +29,7 @@ $App = @{
 
 $root = Split-Path $PSScriptRoot -Parent
 $out = Join-Path $PSScriptRoot 'out'
+if ($NoPublish) { $out = Join-Path $out 'preview' }
 $version = [regex]::Match((Get-Content (Join-Path $root $App.VersionFile) -Raw), $App.VersionPattern).Groups[1].Value
 if (-not $version) { throw "No version found in $($App.VersionFile) with $($App.VersionPattern)." }
 $tag = "v$version"
@@ -39,11 +42,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "The build failed (exit code $LASTEXITCODE)." }
 } finally { Pop-Location }
 
-if (Test-Path $out) { Remove-Item -Recurse -Force $out }
-$stage = Join-Path $out "stage\$($App.Short)"
+$stage = Join-Path $out ("stage-" + [guid]::NewGuid().ToString('N') + "\$($App.Short)")
 New-Item -ItemType Directory -Force $stage | Out-Null
 foreach ($f in $App.Files) { Copy-Item -Path (Join-Path $root $f) -Destination $stage -Recurse -Force }
 if (-not (Test-Path (Join-Path $stage "$($App.Short).exe"))) { throw "The build has no $($App.Short).exe among the Files to ship." }
+Set-PublisherSignature (Join-Path $stage "$($App.Short).exe")
 
 "[2/4] Portable: $($App.Short)-Portable.zip..."
 Compress-Archive -Path $stage -DestinationPath (Join-Path $out "$($App.Short)-Portable.zip") -Force
@@ -51,14 +54,16 @@ Compress-Archive -Path $stage -DestinationPath (Join-Path $out "$($App.Short)-Po
 "[3/4] Installer: $($App.Short)-Setup.exe..."
 $iscc = @('C:\Program Files (x86)\Inno Setup 6\ISCC.exe', 'C:\Program Files\Inno Setup 6\ISCC.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $iscc) { throw 'Inno Setup 6 was not found. Install it from https://jrsoftware.org/isinfo.php; the portable zip is made.' }
-& $iscc /Q "/DMyAppVersion=$version" (Join-Path $PSScriptRoot 'installer.iss')
+& $iscc /Q "/O$out" "/DMyAppVersion=$version" "/DStageDir=$stage" (Join-Path $PSScriptRoot 'installer.iss')
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed (exit code $LASTEXITCODE)." }
-Remove-Item -Recurse -Force (Join-Path $out 'stage')
-"Ready in release\out:"
+$installer = Join-Path $out "$($App.Short)-Setup.exe"
+$portable = Join-Path $out "$($App.Short)-Portable.zip"
+Set-PublisherSignature $installer
+"Ready in $out"
 Get-ChildItem $out | ForEach-Object { "  {0}  ({1:N0} KB)" -f $_.Name, ($_.Length / 1KB) }
 
 "[4/4] Publishing..."
-if ($NoPublish) { 'Not published (-NoPublish).'; return }
+if ($NoPublish) { 'Local build only. No release signatures created.'; return }
 $changelog = Get-Content (Join-Path $root 'CHANGELOG.md') -Raw -Encoding UTF8
 $m = [regex]::Match($changelog, "(?ms)^## v?$([regex]::Escape($version))(?=[ \t\r\n])[^\r\n]*\r?\n(.*?)(?=^## |\z)")
 if (-not $m.Success) { throw "CHANGELOG.md has no '## v$version' section for the release notes." }
@@ -80,8 +85,12 @@ if (-not $Publish) {
     $answer = Read-Host "Publish $tag to GitHub ($($App.Repo)) now? (y/n)"
     if ($answer -notmatch '^(y|yes)$') { 'Not published.'; return }
 }
+if (git -C $root status --porcelain) { throw 'Commit changes before signing a release.' }
+Write-UpdateSignature $installer $tag
+Write-UpdateSignature $portable $tag
 & gh release create $tag (Join-Path $out "$($App.Short)-Setup.exe#Windows x64 installer (recommended)") `
     (Join-Path $out "$($App.Short)-Portable.zip#Windows x64 portable ZIP") `
+    "$installer.sig" "$portable.sig" `
     (Join-Path $root 'SETUP.txt#Windows and Linux - setup guide') `
     --repo $App.Repo --target $head --title "$tag" --notes-file $notes
 if ($LASTEXITCODE -ne 0) { throw 'gh release create failed.' }

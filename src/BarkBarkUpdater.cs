@@ -28,6 +28,7 @@ using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Web.Script.Serialization;
 
@@ -171,8 +172,38 @@ namespace BarkBark
             return up != null && File.Exists(Path.Combine(up, "build.ps1")) && Directory.Exists(Path.Combine(up, "src"));
         }
 
-        // Saves the asset to folder; report gets the share done (0-1). Returns the file's path.
-        public static string Download(Asset a, string folder, Action<double> report)
+        internal static string VerifyUpdate(string path, string tag, string name, byte[] signature, string publicKey)
+        {
+            string hash;
+            using (SHA256 sha = SHA256.Create())
+            using (Stream file = File.OpenRead(path))
+                hash = BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "");
+            byte[] message = Encoding.UTF8.GetBytes(tag + "\n" + name + "\n" + hash);
+            using (RSACryptoServiceProvider rsa = new RSACryptoServiceProvider())
+            {
+                rsa.PersistKeyInCsp = false;
+                rsa.FromXmlString(publicKey);
+                if (!rsa.VerifyData(message, "SHA256", signature))
+                    throw new IOException("The update signature is invalid. Installation stopped.");
+            }
+            return hash;
+        }
+
+        public static string DownloadSetup(Release release, string folder, out string hash)
+        {
+            Asset setup = release.Find(SetupAsset), sig = release.Find(SetupAsset + ".sig");
+            if (setup == null || sig == null || sig.Size != 384)
+                throw new IOException("The release is missing a valid installer signature.");
+            string key;
+            using (StreamReader reader = new StreamReader(typeof(Updater).Assembly.GetManifestResourceStream("UpdatePublicKey")))
+                key = reader.ReadToEnd();
+            byte[] signature = File.ReadAllBytes(Download(sig, folder));
+            string path = Download(setup, folder);
+            hash = VerifyUpdate(path, release.Tag, SetupAsset, signature, key);
+            return path;
+        }
+
+        static string Download(Asset a, string folder)
         {
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             Directory.CreateDirectory(folder);
@@ -183,16 +214,15 @@ namespace BarkBark
             long done = 0;
             using (WebResponse resp = req.GetResponse())
             using (Stream src = resp.GetResponseStream())
-            using (FileStream dst = File.Create(path))
+            using (FileStream dst = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                long total = resp.ContentLength > 0 ? resp.ContentLength : a.Size;
                 byte[] buf = new byte[1 << 16];
                 int n;
                 while ((n = src.Read(buf, 0, buf.Length)) > 0)
                 {
-                    dst.Write(buf, 0, n);
                     done += n;
-                    if (report != null && total > 0) report((double)done / total);
+                    if (done > a.Size) throw new IOException("Unexpected update size.");
+                    dst.Write(buf, 0, n);
                 }
             }
             if (a.Size > 0 && done != a.Size) throw new IOException("The download is incomplete (" + done + " of " + a.Size + " bytes).");
@@ -244,7 +274,7 @@ namespace BarkBark
         // (it starts the app again itself: /RELAUNCH=1), or puts newExe in place of the portable
         // copy's exe in appDir (the old one back if that fails) and starts it. A small window shows
         // it working; visible=false makes it transparent (tests), relaunch=false skips the start.
-        public static string HelperScript(int pid, string appDir, string setup, string newExe, string version, bool relaunch, bool visible)
+        public static string HelperScript(int pid, string appDir, string setup, string newExe, string version, bool relaunch, bool visible, string verifiedHash)
         {
             StringBuilder s = new StringBuilder();
             s.AppendLine("$ErrorActionPreference = 'Stop'");
@@ -279,7 +309,11 @@ namespace BarkBark
             if (setup != null)
             {
                 string args = "'/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'" + (relaunch ? ",'/RELAUNCH=1'" : "");
+                s.AppendLine("$file = [IO.File]::OpenRead(" + Ps(setup) + ")");
+                s.AppendLine("try {");
+                s.AppendLine("if ((Get-FileHash -InputStream $file -Algorithm SHA256).Hash -ne " + Ps(verifiedHash) + ") { throw 'Installer changed after verification.' }");
                 s.AppendLine("$setup = Start-Process -PassThru -FilePath " + Ps(setup) + " -ArgumentList " + args);
+                s.AppendLine("} finally { $file.Dispose() }");
                 s.AppendLine("while (-not $setup.HasExited) { Pump; Start-Sleep -Milliseconds 50 }");
                 s.AppendLine("Done");
                 return s.ToString();
