@@ -4,7 +4,9 @@ What changed in each release. Newest first. "Unreleased" is everything
 since the last release; it becomes the next version's notes (which the
 app's update box shows as "What's new").
 
-## Unreleased (since v0.24)
+## Unreleased (since v0.25)
+
+## v0.25 (2026-12-23)
 
 - **Verified updates:** The installed tracker checks a signed installer before updating.
   Setup also verifies the optional PawnIO driver download.
