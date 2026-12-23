@@ -2,8 +2,13 @@
 
 # BarkBark System Tracker
 
-Part of the BarkBark suite (`C:\work\barkbark suite assets`): its app standard (`apps\README.md`)
-and hidden-test rules (`apps\testing\README.md`) apply here.
+Part of the BarkBark suite. Monitor Windows hardware, see which apps are using resources,
+and check other machines over Tailscale.
+
+![Overview with CPU, GPU, memory and network graphs and their per-app breakdowns](docs/overview.png)
+
+*Overview with sample readings. On the current branch, drag a header to swap cards.
+Each per-app breakdown moves with its card. This feature is newer than v0.24.*
 
 ## Which download do I need?
 
@@ -16,6 +21,13 @@ and hidden-test rules (`apps\testing\README.md`) apply here.
 
 Both Windows packages require administrator rights at runtime. Local monitoring works without Tailscale.
 See the [setup guide](SETUP.txt) for connection checks and how to run in the tray.
+
+## Network alerts
+
+| Bandwidth alerts | Internet health watchdog |
+| --- | --- |
+| ![Set download and upload thresholds and per-app rules](docs/bandwidth-alerts.png) | ![Configure idle checks for YouTube, X and Netflix](docs/internet-watchdog.png) |
+| Flag apps that exceed a rate for a set duration. | Check video download speeds while the PC is idle. |
 
 ## How remote monitoring works
 
