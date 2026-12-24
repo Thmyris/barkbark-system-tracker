@@ -2,8 +2,7 @@
 
 # BarkBark System Tracker
 
-Part of the BarkBark suite. Monitor Windows hardware, see which apps are using resources,
-and check other machines over Tailscale.
+Part of the BarkBark suite. Monitors hardware across multiple devices over Tailscale. Can show which apps are using resources.
 
 ![Overview with CPU, GPU, memory and network graphs and their per-app breakdowns](docs/overview.png)
 
