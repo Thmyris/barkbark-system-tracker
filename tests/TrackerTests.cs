@@ -38,6 +38,7 @@ static class TrackerTests
             {
                 TestFormats();
                 TestUpdateIntegrity();
+                TestDedicatedBytes();
                 CheckReorder();
             }
             catch (Exception ex) { Check("offline", "test exception", false, ex.ToString()); }
@@ -486,8 +487,22 @@ static class TrackerTests
 
     static AppUsage UsageOf(ProcessSnapshot s, string name) { return s.Apps.Find(delegate(AppUsage a) { return a.Name == name; }); }
 
+    static void TestDedicatedBytes()
+    {
+        const long mb = 1L << 20;
+        Check("apps", "inflated dedicated counter uses local GPU memory",
+              ProcessMonitor.DedicatedBytes(92891 * mb, 54 * mb, 116 * mb) == 54 * mb, "");
+        Check("apps", "shared RAM does not inflate dedicated usage",
+              ProcessMonitor.DedicatedBytes(0, 700 * mb, 800 * mb) == 0, "");
+        Check("apps", "missing counters fall back to available readings",
+              ProcessMonitor.DedicatedBytes(900 * mb, null, 300 * mb) == 300 * mb &&
+              ProcessMonitor.DedicatedBytes(500 * mb, null, null) == 500 * mb &&
+              ProcessMonitor.DedicatedBytes(500 * mb, 0, null) == 0, "");
+    }
+
     static void TestApps()
     {
+        TestDedicatedBytes();
         // every process with its memory, quickly
         Stopwatch sw = Stopwatch.StartNew();
         List<ProcInfo> procs = ProcessList.Read();

@@ -88,19 +88,34 @@ namespace BarkBarkTracker
             }
         }
 
+        // Dedicated Usage can grow after allocations are freed (Windows KB 4490156).
+        // Bound each process/adapter separately. Local can include system RAM on
+        // integrated GPUs, so it must never raise a smaller dedicated reading.
+        internal static long DedicatedBytes(long dedicated, long? local, long? committed)
+        {
+            if (local >= 0) dedicated = Math.Min(dedicated, local.Value);
+            if (committed >= 0) dedicated = Math.Min(dedicated, committed.Value);
+            return Math.Max(0, dedicated);
+        }
+
         // Instances are "pid_1234_luid_0x..._phys_0", one per process and graphics card.
         internal static Dictionary<int, long> VramOf(System.Diagnostics.InstanceDataCollectionCollection data)
         {
             Dictionary<int, long> d = new Dictionary<int, long>();
             System.Diagnostics.InstanceDataCollection ded = data["Dedicated Usage"];
             if (ded == null) return d;
+            var local = data["Local Usage"];
+            var committed = data["Total Committed"];
             foreach (System.Diagnostics.InstanceData i in ded.Values)
             {
                 int pid = PidOf(i.InstanceName);
                 if (pid <= 0) continue;
                 long v;
                 d.TryGetValue(pid, out v);
-                d[pid] = v + i.RawValue;
+                var l = local == null ? null : local[i.InstanceName];
+                var c = committed == null ? null : committed[i.InstanceName];
+                d[pid] = v + DedicatedBytes(i.RawValue, l == null ? (long?)null : l.RawValue,
+                                           c == null ? (long?)null : c.RawValue);
             }
             return d;
         }

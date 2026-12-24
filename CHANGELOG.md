@@ -6,6 +6,8 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.25)
 
+- **Fixed inflated video memory readings by app.** Overview and Apps now cross-check Windows GPU counters before adding up each app's processes.
+
 ## v0.25 (2026-12-23)
 
 - **Verified updates:** The installed tracker checks a signed installer before updating.
