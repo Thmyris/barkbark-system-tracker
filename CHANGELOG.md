@@ -6,6 +6,7 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.25)
 
+- **Machine buttons stay visible in crowded headers.** When the window is narrow, zoomed in, or showing a debug build, the header now hides secondary text (build version, debug label, tracking time, admin status, and if needed uptime/title) before squeezing the other PCs out of sight.
 - **Fixed inflated video memory readings by app.** Overview and Apps now cross-check Windows GPU counters before adding up each app's processes.
 
 ## v0.25 (2026-12-23)

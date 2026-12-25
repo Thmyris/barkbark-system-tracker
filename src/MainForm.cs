@@ -39,7 +39,7 @@ namespace BarkBarkTracker
         readonly History cpuLoad = new History(), ramUsed = new History(), netDown = new History(), netUp = new History();
         readonly Dictionary<string, History> gpuLoad = new Dictionary<string, History>();
 
-        readonly Header header;
+        internal readonly Header header;
         readonly TabBar tabs;
         internal int HeaderHeightForTests { get { return header.Height + tabs.Height; } }
         readonly Panel overviewPage;
@@ -1650,7 +1650,8 @@ namespace BarkBarkTracker
             foreach (List<MachineBar.Item> l in new[] { online, offline, cOnline, cOffline }) { l.Sort(byName); items.AddRange(l); }
             machineBar.SetItems(items, SelectedMachine);
             bool show = items.Count > 1;
-            if (machineBar.Visible != show) { machineBar.Visible = show; header.Invalidate(); }
+            if (machineBar.Visible != show) machineBar.Visible = show;
+            header.Invalidate();
         }
 
         // Shows a machine ("" = this PC, with its tabs).
@@ -1974,7 +1975,7 @@ namespace BarkBarkTracker
 
         internal static DateTime BootTime { get { return DateTime.Now - TimeSpan.FromMilliseconds(Native.GetTickCount64()); } }
 
-        sealed class Header : Control
+        internal sealed class Header : Control
         {
             readonly MainForm form;
             Font title = Theme.Ui(13f, FontStyle.Bold), small = Theme.Ui(9f), smallBold = Theme.Ui(9f, FontStyle.Bold);
@@ -1997,6 +1998,10 @@ namespace BarkBarkTracker
             }
             public long ReadMs;
             internal MachineBar Machines;   // placed in the free space between the title and the admin state
+            // for tests
+            internal bool? DebugOverride = null;
+            internal string BuildOverride = null;
+            internal bool ShowBuildForTests, ShowDebugForTests, ShowTrackingForTests, ShowAdminForTests, ShowUpForTests, ShowTitleForTests;
             // the menu buttons at the right, left to right
             readonly string[] labels = { "Options ▾", "Help ▾" };
             readonly Rectangle[] boxes = new Rectangle[2];
@@ -2012,18 +2017,27 @@ namespace BarkBarkTracker
                 Cursor = Cursors.Default;
             }
 
+            static void Span(int pad, int gap, int menuLeft, int menuGap,
+                             bool showTitle, bool showDebug, bool showBuild, bool showUp, bool showAdmin, bool showTracking,
+                             int titleW, int debugTitleW, int buildW, int upW, int adminLeft, int trackLeft,
+                             out int from, out int to)
+            {
+                int leftW = showTitle ? (showDebug ? debugTitleW : titleW) + (showBuild ? buildW : 0) : 0;
+                if (showUp && upW > leftW) leftW = upW;
+                from = leftW > 0 ? pad + leftW + gap : pad;
+                if (showAdmin && showTracking) to = Math.Min(adminLeft, trackLeft) - gap;
+                else if (showAdmin) to = adminLeft - gap;
+                else if (showTracking) to = trackLeft - gap;
+                else to = menuLeft - menuGap;
+            }
+
             protected override void OnPaint(PaintEventArgs e)
             {
                 Graphics g = e.Graphics;
                 g.Clear(BackColor);
-                int pad = Z(16);
-                TextRenderer.DrawText(g, App.IsDebug ? App.Name + "  DEBUG" : App.Name, title, new Point(pad, Z(10)), Theme.Text, TextFormatFlags.NoPrefix);
-                if (App.IsDebug) TextRenderer.DrawText(g, App.Build, small, new Point(pad + TextRenderer.MeasureText(g, App.Name + "  DEBUG", title).Width + Z(6), Z(17)), Theme.Warn, TextFormatFlags.NoPrefix);
-                DateTime boot = BootTime;
-                string up = "PC up " + Fmt.Span(DateTime.Now - boot) + "  ·  since " + Fmt.When(boot);
-                TextRenderer.DrawText(g, up, small, new Point(pad, Z(36)), Theme.SubText, TextFormatFlags.NoPrefix);
+                int pad = Z(16), gap = Z(16), menuGap = Z(12);
 
-                // right side: the menu buttons, then the admin state
+                // right side: the menu buttons always stay
                 int right = Width - pad;
                 for (int i = labels.Length - 1; i >= 0; i--)
                 {
@@ -2035,21 +2049,99 @@ namespace BarkBarkTracker
                 }
                 int left = boxes[0].X - Z(18);
 
+                bool isDebug = DebugOverride.HasValue ? DebugOverride.Value : App.IsDebug;
+                string buildText = BuildOverride != null ? BuildOverride : (isDebug ? App.Build : "");
+                DateTime boot = BootTime;
+                string up = "PC up " + Fmt.Span(DateTime.Now - boot) + "  ·  since " + Fmt.When(boot);
                 string state = form.admin ? "Administrator" : "Not administrator: no CPU temps, fans or disks";
                 Color sc = form.admin ? Theme.Good : Theme.Warn;
-                Size ss = TextRenderer.MeasureText(g, state, smallBold);
-                int sx = left - ss.Width;
-                using (SolidBrush b = new SolidBrush(sc)) g.FillEllipse(b, sx - Z(14), Z(12) + ss.Height / 2 - Z(4), Z(8), Z(8));
-                TextRenderer.DrawText(g, state, smallBold, new Point(sx, Z(12)), sc, TextFormatFlags.NoPrefix);
                 string tracking = "Tracking " + Fmt.Span(DateTime.Now - form.started) + (ReadMs > 0 ? "  ·  read in " + ReadMs + " ms" : "");
+
+                Size titleSize = TextRenderer.MeasureText(g, App.Name, title);
+                Size debugTitleSize = isDebug ? TextRenderer.MeasureText(g, App.Name + "  DEBUG", title) : titleSize;
+                int buildW = (isDebug && buildText.Length > 0) ? TextRenderer.MeasureText(g, buildText, small).Width + Z(6) : 0;
+                Size upSize = TextRenderer.MeasureText(g, up, small);
+                Size ss = TextRenderer.MeasureText(g, state, smallBold);
                 Size ts = TextRenderer.MeasureText(g, tracking, small);
-                TextRenderer.DrawText(g, tracking, small, new Point(left - ts.Width, Z(36)), Theme.Dim, TextFormatFlags.NoPrefix);
+                int sx = left - ss.Width, adminLeft = sx - Z(14), trackLeft = left - ts.Width;
+
+                bool hasMachines = Machines != null && Machines.Visible;
+                int needFull = hasMachines ? Machines.PreferredWidth(g) : 0;
+                int needMin = hasMachines ? Machines.MinimumWidth(g) : 0;
+
+                bool showBuild = isDebug && buildText.Length > 0;
+                bool showDebug = isDebug;
+                bool showTracking = true, showAdmin = true, showUp = true, showTitle = true;
+
+                // Shed secondary header text first so the machine buttons stay visible on narrow or zoomed windows.
+                int from, to;
+                Span(pad, gap, boxes[0].X, menuGap, showTitle, showDebug, showBuild, showUp, showAdmin, showTracking,
+                     titleSize.Width, debugTitleSize.Width, buildW, upSize.Width, adminLeft, trackLeft, out from, out to);
+                if (to - from < needFull && showBuild)
+                {
+                    showBuild = false;
+                    Span(pad, gap, boxes[0].X, menuGap, showTitle, showDebug, showBuild, showUp, showAdmin, showTracking,
+                         titleSize.Width, debugTitleSize.Width, buildW, upSize.Width, adminLeft, trackLeft, out from, out to);
+                }
+                if (to - from < needFull && showDebug)
+                {
+                    showDebug = false;
+                    Span(pad, gap, boxes[0].X, menuGap, showTitle, showDebug, showBuild, showUp, showAdmin, showTracking,
+                         titleSize.Width, debugTitleSize.Width, buildW, upSize.Width, adminLeft, trackLeft, out from, out to);
+                }
+                if (to - from < needFull && showTracking)
+                {
+                    showTracking = false;
+                    Span(pad, gap, boxes[0].X, menuGap, showTitle, showDebug, showBuild, showUp, showAdmin, showTracking,
+                         titleSize.Width, debugTitleSize.Width, buildW, upSize.Width, adminLeft, trackLeft, out from, out to);
+                }
+                if (to - from < needFull && showAdmin)
+                {
+                    showAdmin = false;
+                    Span(pad, gap, boxes[0].X, menuGap, showTitle, showDebug, showBuild, showUp, showAdmin, showTracking,
+                         titleSize.Width, debugTitleSize.Width, buildW, upSize.Width, adminLeft, trackLeft, out from, out to);
+                }
+                if (to - from < needFull && showUp && upSize.Width > titleSize.Width)
+                {
+                    showUp = false;
+                    Span(pad, gap, boxes[0].X, menuGap, showTitle, showDebug, showBuild, showUp, showAdmin, showTracking,
+                         titleSize.Width, debugTitleSize.Width, buildW, upSize.Width, adminLeft, trackLeft, out from, out to);
+                }
+                if (to - from < needMin && showUp)
+                {
+                    showUp = false;
+                    Span(pad, gap, boxes[0].X, menuGap, showTitle, showDebug, showBuild, showUp, showAdmin, showTracking,
+                         titleSize.Width, debugTitleSize.Width, buildW, upSize.Width, adminLeft, trackLeft, out from, out to);
+                }
+                if (to - from < needMin && showTitle)
+                {
+                    showTitle = false;
+                    Span(pad, gap, boxes[0].X, menuGap, showTitle, showDebug, showBuild, showUp, showAdmin, showTracking,
+                         titleSize.Width, debugTitleSize.Width, buildW, upSize.Width, adminLeft, trackLeft, out from, out to);
+                }
+                ShowBuildForTests = showBuild; ShowDebugForTests = showDebug; ShowTrackingForTests = showTracking;
+                ShowAdminForTests = showAdmin; ShowUpForTests = showUp; ShowTitleForTests = showTitle;
+
+                if (showTitle)
+                {
+                    int ty = showUp ? Z(10) : (Height - titleSize.Height) / 2;
+                    TextRenderer.DrawText(g, showDebug ? App.Name + "  DEBUG" : App.Name, title, new Point(pad, ty), Theme.Text, TextFormatFlags.NoPrefix);
+                    if (showBuild) TextRenderer.DrawText(g, buildText, small, new Point(pad + debugTitleSize.Width + Z(6), ty + Z(7)), Theme.Warn, TextFormatFlags.NoPrefix);
+                }
+                if (showUp)
+                    TextRenderer.DrawText(g, up, small, new Point(pad, showTitle ? Z(36) : (Height - upSize.Height) / 2), Theme.SubText, TextFormatFlags.NoPrefix);
+
+                if (showAdmin)
+                {
+                    int ay = showTracking ? Z(12) : (Height - ss.Height) / 2;
+                    using (SolidBrush b = new SolidBrush(sc)) g.FillEllipse(b, sx - Z(14), ay + ss.Height / 2 - Z(4), Z(8), Z(8));
+                    TextRenderer.DrawText(g, state, smallBold, new Point(sx, ay), sc, TextFormatFlags.NoPrefix);
+                }
+                if (showTracking)
+                    TextRenderer.DrawText(g, tracking, small, new Point(trackLeft, showAdmin ? Z(36) : (Height - ts.Height) / 2), Theme.Dim, TextFormatFlags.NoPrefix);
+
                 if (Machines != null)
                 {
-                    int from = pad + Math.Max(TextRenderer.MeasureText(g, up, small).Width,
-                                              TextRenderer.MeasureText(g, App.IsDebug ? App.Name + "  DEBUG" : App.Name, title).Width
-                                              + (App.IsDebug ? TextRenderer.MeasureText(g, App.Build, small).Width + Z(6) : 0)) + Z(24);
-                    int to = Math.Min(sx - Z(14), left - ts.Width) - Z(24);
                     Rectangle want = new Rectangle(from, (Height - Machines.Height) / 2, Math.Max(0, to - from), Machines.Height);
                     if (Machines.Bounds != want) Machines.Bounds = want;
                 }
@@ -2558,6 +2650,27 @@ namespace BarkBarkTracker
             return w;
         }
 
+        public int PreferredWidth(Graphics g)
+        {
+            int total = Z(10);
+            for (int i = 0; i < items.Count; i++) total += ItemWidth(g, i, items[i].Container && (i == 0 || !items[i - 1].Container));
+            return total;
+        }
+
+        // Enough for This PC, the picked machine (if different), and "+N" when others are folded away.
+        public int MinimumWidth(Graphics g)
+        {
+            if (items.Count == 0) return 0;
+            int full = PreferredWidth(g);
+            int w = Z(10);
+            int sel = items.FindIndex(delegate(Item it) { return it.Name == selected; });
+            int shown = 0;
+            if (items.Count > 0) { w += ItemWidth(g, 0, items[0].Container); shown++; }
+            if (sel > 0) { w += ItemWidth(g, sel, items[sel].Container); shown++; }
+            if (items.Count > shown) w += TextRenderer.MeasureText(g, "+" + items.Count, font).Width + Z(24);
+            return Math.Min(full, w);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
@@ -2565,8 +2678,7 @@ namespace BarkBarkTracker
             boxes.Clear(); boxItem.Clear(); hidden.Clear();
             int dot = Z(7);
             // which fit: in order, the selected one always; the rest behind "+N"
-            int total = Z(10);
-            for (int i = 0; i < items.Count; i++) total += ItemWidth(g, i, items[i].Container && (i == 0 || !items[i - 1].Container));
+            int total = PreferredWidth(g);
             bool[] show = new bool[items.Count];
             if (total <= Width) for (int i = 0; i < items.Count; i++) show[i] = true;
             else

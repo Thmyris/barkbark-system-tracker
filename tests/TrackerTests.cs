@@ -105,6 +105,7 @@ static class TrackerTests
             Step("debug copy", TestDebugBuildWatch);
             Step("bursts by app", TestWhoAndZoom);
             Step("machines", TestMachines);
+            Step("header", TestHeaderCrowd);
             Step("share", TestShare);
             Step("hover", TestHover);
             Step("reorder", TestReorder);
@@ -1154,6 +1155,87 @@ static class TrackerTests
         Ui(delegate { form.SelectMachine(""); });
         Check("machines", "This PC brings back its own tabs", Ui(delegate { return form.Dash.Visible && !form.machinesPage.Visible; }), "");
         Ui(delegate { form.Size = new Size(1180, 780); });
+    }
+
+    static void TestHeaderCrowd()
+    {
+        Ui(delegate
+        {
+            Size oldSize = form.Size;
+            float oldZoom = form.Dash.Zoom;
+            string oldSel = form.SelectedMachine;
+            List<MachineBar.Item> oldItems = new List<MachineBar.Item>(form.machineBar.Items);
+            bool oldVis = form.machineBar.Visible;
+            try
+            {
+                List<MachineBar.Item> nine = new List<MachineBar.Item>
+                {
+                    new MachineBar.Item { Name = "", Label = "This PC", Dot = Theme.Good },
+                    new MachineBar.Item { Name = "laptop-workstation", Label = "laptop-workstation", Dot = Theme.Warn },
+                    new MachineBar.Item { Name = "phone-android-main", Label = "phone-android-main", Dot = Theme.Warn },
+                    new MachineBar.Item { Name = "pi3b", Label = "pi3b", Dot = Theme.Good },
+                    new MachineBar.Item { Name = "desktop-office-win2024", Label = "desktop-office-win2024", Dot = Theme.Dim, Dim = true },
+                    new MachineBar.Item { Name = "svc-alpha", Label = "svc-alpha", Dot = Theme.Dim, Dim = true, Container = true },
+                    new MachineBar.Item { Name = "homelab", Label = "homelab", Dot = Theme.Dim, Dim = true, Container = true },
+                    new MachineBar.Item { Name = "svc-beta", Label = "svc-beta", Dot = Theme.Dim, Dim = true, Container = true },
+                    new MachineBar.Item { Name = "svc-gamma", Label = "svc-gamma", Dot = Theme.Dim, Dim = true, Container = true },
+                };
+                form.header.DebugOverride = true;
+                form.header.BuildOverride = "eb1a079, built 24 Dec 04:41";
+                form.header.ReadMs = 131;
+                form.machineBar.Visible = true;
+                form.machineBar.SetItems(nine, "pi3b");
+
+                // 1. Crowded debug header at 1.45x zoom: build/debug/status text hides so machine buttons stay visible
+                form.Size = new Size(1634, 975);
+                form.header.Zoom = 1.45f;
+                form.machineBar.Zoom = 1.45f;
+                using (Bitmap b = new Bitmap(form.header.Width, Math.Max(1, form.header.Height))) form.header.DrawToBitmap(b, new Rectangle(Point.Empty, b.Size));
+                using (Bitmap b = new Bitmap(Math.Max(1, form.machineBar.Width), Math.Max(1, form.machineBar.Height))) form.machineBar.DrawToBitmap(b, new Rectangle(Point.Empty, b.Size));
+                int minW;
+                using (Graphics g = form.machineBar.CreateGraphics()) minW = form.machineBar.MinimumWidth(g);
+                Check("header", "crowded debug header hides build/debug/status instead of crushing machines",
+                      form.machineBar.Width >= minW && !form.header.ShowBuildForTests && !form.header.ShowDebugForTests
+                      && !form.header.ShowTrackingForTests && !form.header.ShowAdminForTests
+                      && form.machineBar.ShownForTests.Contains("") && form.machineBar.ShownForTests.Contains("pi3b"),
+                      "w=" + form.machineBar.Width + " min=" + minW + " shown=" + string.Join(",", form.machineBar.ShownForTests.ToArray()) + " +" + form.machineBar.HiddenForTests);
+
+                // 2. Narrow window at 1.45x zoom: drops title/uptime too so the machine bar still fits
+                form.Size = new Size(760, 600);
+                using (Bitmap b = new Bitmap(form.header.Width, Math.Max(1, form.header.Height))) form.header.DrawToBitmap(b, new Rectangle(Point.Empty, b.Size));
+                using (Bitmap b = new Bitmap(Math.Max(1, form.machineBar.Width), Math.Max(1, form.machineBar.Height))) form.machineBar.DrawToBitmap(b, new Rectangle(Point.Empty, b.Size));
+                Check("header", "narrow zoomed header drops title/uptime to keep selected machine visible",
+                      form.machineBar.Width > 0 && !form.header.ShowTitleForTests && !form.header.ShowUpForTests
+                      && form.machineBar.ShownForTests.Contains("pi3b"),
+                      "w=" + form.machineBar.Width + " shown=" + string.Join(",", form.machineBar.ShownForTests.ToArray()) + " +" + form.machineBar.HiddenForTests);
+
+                // 3. Wide window with few machines: all header text stays visible
+                List<MachineBar.Item> two = new List<MachineBar.Item> { nine[0], nine[3] };
+                form.machineBar.SetItems(two, "pi3b");
+                form.Size = new Size(1920, 1040);
+                form.header.Zoom = 1.0f;
+                form.machineBar.Zoom = 1.0f;
+                using (Bitmap b = new Bitmap(form.header.Width, Math.Max(1, form.header.Height))) form.header.DrawToBitmap(b, new Rectangle(Point.Empty, b.Size));
+                using (Bitmap b = new Bitmap(Math.Max(1, form.machineBar.Width), Math.Max(1, form.machineBar.Height))) form.machineBar.DrawToBitmap(b, new Rectangle(Point.Empty, b.Size));
+                Check("header", "wide header keeps build/debug/status text when all machines fit",
+                      form.header.ShowBuildForTests && form.header.ShowDebugForTests && form.header.ShowTrackingForTests
+                      && form.header.ShowAdminForTests && form.header.ShowTitleForTests && form.header.ShowUpForTests
+                      && form.machineBar.HiddenForTests == 0 && form.machineBar.ShownForTests.Count == 2,
+                      "w=" + form.machineBar.Width + " build=" + form.header.ShowBuildForTests + " debug=" + form.header.ShowDebugForTests
+                      + " track=" + form.header.ShowTrackingForTests + " admin=" + form.header.ShowAdminForTests);
+            }
+            finally
+            {
+                form.header.DebugOverride = null;
+                form.header.BuildOverride = null;
+                form.machineBar.SetItems(oldItems, oldSel);
+                form.machineBar.Visible = oldVis;
+                form.Size = oldSize;
+                form.header.Zoom = oldZoom;
+                form.machineBar.Zoom = oldZoom;
+                form.header.Invalidate();
+            }
+        });
     }
 
     // Mousing over a graph, an activity strip or the per-core bars shows what is there.
