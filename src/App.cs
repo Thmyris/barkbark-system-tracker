@@ -15,7 +15,7 @@ namespace BarkBarkTracker
     public static class App
     {
         public const string Name = "BarkBark System Tracker";
-        public const string Version = "0.25";
+        public const string Version = "0.26";
 #if DEBUGBUILD
         // The debug copy (build.ps1 -Debug, rebuilt after every commit): its own exe, data folder,
         // network session and lock, so it runs beside the installed one. No installer, no Start with
