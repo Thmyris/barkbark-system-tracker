@@ -4,7 +4,9 @@ What changed in each release. Newest first. "Unreleased" is everything
 since the last release; it becomes the next version's notes (which the
 app's update box shows as "What's new").
 
-## Unreleased (since v0.26)
+## Unreleased (since v0.27)
+
+## v0.27 (2026-12-27)
 
 - **Ghost view and drop-below reordering on Overview:** Dragging a card now carries a semi-transparent preview under the cursor with a soft shadow, dims the original slot with a dashed outline, and shows an insertion line so you can drop cards above or below any card (including into another column or below the last card), instead of only swapping two cards. Existing saved layouts still load.
 
