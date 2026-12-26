@@ -235,7 +235,15 @@ namespace BarkBarkTracker
         // Keep the sensor list in its original order. Only the local Overview swaps slots.
         internal string OverviewOrder;
         internal event Action<string> OrderChanged;
-        string moving, target;
+        sealed class DropTarget
+        {
+            public string Unit;
+            public bool After;
+            public int LineX, LineY, LineW;
+        }
+
+        string moving;
+        DropTarget drop;
         Rectangle dragThreshold;
         Point dragStart, dragPos;
         Bitmap dragGhost;
@@ -243,6 +251,119 @@ namespace BarkBarkTracker
         Rectangle dragGhostRect;
         bool dragging;
         System.Windows.Forms.Timer scrollTimer;
+
+        static bool SameDrop(DropTarget a, DropTarget b)
+        {
+            if (a == null && b == null) return true;
+            if (a == null || b == null) return false;
+            return a.Unit == b.Unit && a.After == b.After && a.LineX == b.LineX && a.LineY == b.LineY && a.LineW == b.LineW;
+        }
+
+        // Visual columns of unit keys on screen, sorted left-to-right then top-to-bottom.
+        List<List<string>> VisualColumns()
+        {
+            Dictionary<int, List<KeyValuePair<int, string>>> byX = new Dictionary<int, List<KeyValuePair<int, string>>>();
+            HashSet<string> seen = new HashSet<string>();
+            for (int i = 0; i < cards.Count && i < boxes.Count; i++)
+            {
+                if (boxes[i].IsEmpty) continue;
+                string key = Unit(cards[i]);
+                if (!seen.Add(key)) continue;
+                Rectangle b = UnitBounds(key);
+                List<KeyValuePair<int, string>> list;
+                if (!byX.TryGetValue(b.X, out list)) byX[b.X] = list = new List<KeyValuePair<int, string>>();
+                list.Add(new KeyValuePair<int, string>(b.Y, key));
+            }
+            List<int> xs = new List<int>(byX.Keys);
+            xs.Sort();
+            List<List<string>> cols = new List<List<string>>();
+            foreach (int x in xs)
+            {
+                List<KeyValuePair<int, string>> list = byX[x];
+                list.Sort(delegate(KeyValuePair<int, string> a, KeyValuePair<int, string> b) { return a.Key.CompareTo(b.Key); });
+                List<string> col = new List<string>();
+                foreach (KeyValuePair<int, string> kv in list) col.Add(kv.Value);
+                if (col.Count > 0) cols.Add(col);
+            }
+            return cols;
+        }
+
+        bool IsNoOpDrop(List<List<string>> cols, string from, string anchor, bool after)
+        {
+            if (anchor == from) return true;
+            for (int c = 0; c < cols.Count; c++)
+            {
+                int fi = cols[c].IndexOf(from);
+                int ai = cols[c].IndexOf(anchor);
+                if (fi >= 0 && ai >= 0)
+                    return (!after && ai == fi + 1) || (after && ai == fi - 1);
+            }
+            return false;
+        }
+
+        DropTarget HitDrop(Point p)
+        {
+            if (OverviewOrder == null || moving == null) return null;
+            List<List<string>> cols = VisualColumns();
+            int halfPad = Pad / 2;
+            for (int c = 0; c < cols.Count; c++)
+            {
+                List<string> col = cols[c];
+                if (col.Count == 0) continue;
+                Rectangle first = UnitBounds(col[0]);
+                Rectangle last = UnitBounds(col[col.Count - 1]);
+                if (p.X < first.X - halfPad || p.X >= first.Right + halfPad) continue;
+
+                // Directly over a unit in this column: upper half inserts before, lower half after.
+                for (int i = 0; i < col.Count; i++)
+                {
+                    string u = col[i];
+                    Rectangle b = UnitBounds(u);
+                    if (p.Y < b.Top - halfPad || p.Y >= b.Bottom + halfPad) continue;
+                    bool after = p.Y >= b.Top + b.Height / 2;
+                    if (IsNoOpDrop(cols, moving, u, after)) return null;
+                    return new DropTarget
+                    {
+                        Unit = u,
+                        After = after,
+                        LineX = b.X,
+                        LineW = b.Width,
+                        LineY = after ? b.Bottom + halfPad : b.Top - halfPad
+                    };
+                }
+
+                // Above the top card of this column.
+                if (p.Y < first.Top - halfPad)
+                {
+                    string u = col[0];
+                    if (IsNoOpDrop(cols, moving, u, false)) return null;
+                    return new DropTarget
+                    {
+                        Unit = u,
+                        After = false,
+                        LineX = first.X,
+                        LineW = first.Width,
+                        LineY = first.Top - halfPad
+                    };
+                }
+
+                // Below the last card of this column.
+                if (p.Y >= last.Bottom + halfPad)
+                {
+                    string u = col[col.Count - 1];
+                    if (IsNoOpDrop(cols, moving, u, true)) return null;
+                    return new DropTarget
+                    {
+                        Unit = u,
+                        After = true,
+                        LineX = last.X,
+                        LineW = last.Width,
+                        LineY = last.Bottom + halfPad
+                    };
+                }
+            }
+            return null;
+        }
 
         Rectangle UnitBounds(string unit)
         {
@@ -305,7 +426,7 @@ namespace BarkBarkTracker
             Point pos = page.AutoScrollPosition;
             page.AutoScrollPosition = new Point(-pos.X, Math.Max(0, -pos.Y + step));
             dragPos = PointToClient(MousePosition);
-            target = HitUnit(dragPos, false);
+            drop = HitDrop(dragPos);
             Invalidate();
         }
 
@@ -348,7 +469,8 @@ namespace BarkBarkTracker
             if (moving == null) return;
             if (scrollTimer != null) { scrollTimer.Dispose(); scrollTimer = null; }
             DisposeGhost();
-            moving = target = null;
+            moving = null;
+            drop = null;
             dragging = false;
             Capture = false;
             Cursor = Cursors.Default;
@@ -383,17 +505,28 @@ namespace BarkBarkTracker
         protected override void OnMouseUp(MouseEventArgs e)
         {
             if (moving == null || e.Button != MouseButtons.Left) { base.OnMouseUp(e); return; }
-            string from = moving, to = dragging ? HitUnit(e.Location, false) : null;
+            string from = moving;
+            DropTarget dt = dragging ? HitDrop(e.Location) : null;
             CancelMove();
-            if (to == null || to == from) return;
-            List<string> order = new List<string>();
-            foreach (List<int> group in Groups())
-                foreach (int i in group)
-                    if (!order.Contains(Unit(cards[i]))) order.Add(Unit(cards[i]));
-            int a = order.IndexOf(from), b = order.IndexOf(to);
-            order[a] = to;
-            order[b] = from;
-            SetOrder(string.Join(",", order.ToArray()));
+            if (dt == null) return;
+            List<List<string>> cols = VisualColumns();
+            if (IsNoOpDrop(cols, from, dt.Unit, dt.After)) return;
+            for (int c = cols.Count - 1; c >= 0; c--)
+            {
+                cols[c].Remove(from);
+                if (cols[c].Count == 0) cols.RemoveAt(c);
+            }
+            for (int c = 0; c < cols.Count; c++)
+            {
+                int idx = cols[c].IndexOf(dt.Unit);
+                if (idx < 0) continue;
+                cols[c].Insert(dt.After ? idx + 1 : idx, from);
+                break;
+            }
+            List<string> parts = new List<string>();
+            foreach (List<string> col in cols)
+                if (col.Count > 0) parts.Add(string.Join(",", col.ToArray()));
+            SetOrder(string.Join("|", parts.ToArray()));
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -413,15 +546,15 @@ namespace BarkBarkTracker
                 }
                 SetHover(null);
                 dragPos = e.Location;
-                string next = HitUnit(e.Location, false);
-                if (started || next != target) Invalidate();
+                DropTarget next = HitDrop(e.Location);
+                if (started || !SameDrop(next, drop)) Invalidate();
                 else
                 {
                     InvalidateGhost(dragGhostRect);
                     InvalidateGhost(GhostRectAt(dragPos));
                 }
-                target = next;
-                Cursor = target == null ? Cursors.No : Cursors.SizeAll;
+                drop = next;
+                Cursor = Cursors.SizeAll;
                 return;
             }
             Meter m = MeterAt(e.Location);
@@ -610,7 +743,41 @@ namespace BarkBarkTracker
             List<List<int>> result = order.ConvertAll(delegate(int o) { return groups[o]; });
             if (string.IsNullOrEmpty(OverviewOrder)) return layoutGroups = result;
 
-            // Preserve the default number of units in each column group. Missing devices
+            // Explicit column layout ("cpu,net|gpu0|disk"): each '|'-separated segment is a column.
+            if (OverviewOrder.IndexOf('|') >= 0)
+            {
+                Dictionary<string, List<int>> colUnits = new Dictionary<string, List<int>>();
+                Dictionary<string, int> defaultCol = new Dictionary<string, int>();
+                for (int j = 0; j < result.Count; j++)
+                    foreach (int i in result[j])
+                    {
+                        string key = Unit(cards[i]);
+                        if (!colUnits.ContainsKey(key)) { colUnits[key] = new List<int>(); defaultCol[key] = j; }
+                        colUnits[key].Add(i);
+                    }
+                List<List<int>> custom = new List<List<int>>();
+                HashSet<string> placed = new HashSet<string>();
+                foreach (string part in OverviewOrder.Split('|'))
+                {
+                    List<int> col = new List<int>();
+                    foreach (string key in part.Split(','))
+                    {
+                        if (key.Length == 0 || !colUnits.ContainsKey(key) || !placed.Add(key)) continue;
+                        col.AddRange(colUnits[key]);
+                    }
+                    if (col.Count > 0) custom.Add(col);
+                }
+                foreach (KeyValuePair<string, List<int>> kv in colUnits)
+                {
+                    if (placed.Contains(kv.Key)) continue;
+                    if (custom.Count == 0) custom.Add(new List<int>());
+                    int idx = Math.Max(0, Math.Min(custom.Count - 1, defaultCol[kv.Key]));
+                    custom[idx].AddRange(kv.Value);
+                }
+                return layoutGroups = custom;
+            }
+
+            // Legacy flat swap order: preserve the default number of units in each column group.
             // are skipped and newly detected devices take their default slots.
             Dictionary<string, List<int>> units = new Dictionary<string, List<int>>();
             List<List<string>> slots = new List<List<string>>();
@@ -766,25 +933,26 @@ namespace BarkBarkTracker
                 if (!movingBounds.IsEmpty && (dragGhost == null || dragGhost.Size != movingBounds.Size))
                     CaptureGhost();
                 using (SolidBrush dim = new SolidBrush(Color.FromArgb(165, Theme.Back)))
-                using (SolidBrush dropTint = new SolidBrush(Color.FromArgb(28, Theme.Accent)))
                 using (Pen srcPen = new Pen(Theme.SubText, Math.Max(1, Z(1))) { DashStyle = DashStyle.Dash })
-                using (Pen dstPen = new Pen(Theme.Accent, Z(2)))
                 {
                     for (int i = 0; i < boxes.Count; i++)
                     {
-                        string key = Unit(cards[i]);
-                        if (key == moving)
-                        {
-                            g.FillRectangle(dim, boxes[i]);
-                            Rectangle r = Rectangle.Inflate(boxes[i], -1, -1);
-                            g.DrawRectangle(srcPen, r);
-                        }
-                        else if (target != null && key == target)
-                        {
-                            g.FillRectangle(dropTint, boxes[i]);
-                            Rectangle r = Rectangle.Inflate(boxes[i], -1, -1);
-                            g.DrawRectangle(dstPen, r);
-                        }
+                        if (Unit(cards[i]) != moving) continue;
+                        g.FillRectangle(dim, boxes[i]);
+                        Rectangle r = Rectangle.Inflate(boxes[i], -1, -1);
+                        g.DrawRectangle(srcPen, r);
+                    }
+                }
+                if (drop != null)
+                {
+                    int barH = Math.Max(2, Z(3));
+                    int dot = Math.Max(4, Z(6));
+                    int y = drop.LineY - barH / 2;
+                    using (SolidBrush bar = new SolidBrush(Theme.Accent))
+                    {
+                        g.FillRectangle(bar, drop.LineX, y, drop.LineW, barH);
+                        g.FillEllipse(bar, drop.LineX - dot / 2, drop.LineY - dot / 2, dot, dot);
+                        g.FillEllipse(bar, drop.LineX + drop.LineW - dot / 2, drop.LineY - dot / 2, dot, dot);
                     }
                 }
                 if (dragGhost != null && !movingBounds.IsEmpty)

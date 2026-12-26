@@ -6,7 +6,7 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.26)
 
-- **Ghost view when dragging Overview cards:** Moving a card now carries a semi-transparent preview under the cursor with a soft shadow, dims the original slot with a dashed outline, and highlights the drop target.
+- **Ghost view and drop-below reordering on Overview:** Dragging a card now carries a semi-transparent preview under the cursor with a soft shadow, dims the original slot with a dashed outline, and shows an insertion line so you can drop cards above or below any card (including into another column or below the last card), instead of only swapping two cards. Existing saved layouts still load.
 
 ## v0.26 (2026-12-25)
 

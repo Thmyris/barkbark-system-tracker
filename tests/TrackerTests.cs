@@ -1246,28 +1246,57 @@ static class TrackerTests
             using (Dashboard d = new Dashboard { Width = 1600, OverviewOrder = "" })
             {
                 Card cpu = new Card { Key = "cpu" }, apps = new Card { Key = "cpuapps" };
+                Card ram = new Card { Key = "ram" };
                 Card disk = new Card { Key = "disk", Group = 1 }, io = new Card { Key = "ioapps", Group = 1 };
-                List<Card> list = new List<Card> { cpu, apps, disk, io };
+                Card net = new Card { Key = "net", Group = 2 };
+                List<Card> list = new List<Card> { cpu, apps, ram, disk, io, net };
                 d.SetCards(list);
+                Action<string, Card, int, int> mouseAt = delegate(string name, Card c, int x, int y)
+                {
+                    typeof(Dashboard).GetMethod("OnMouse" + name, System.Reflection.BindingFlags.NonPublic |
+                        System.Reflection.BindingFlags.Instance).Invoke(d, new object[] {
+                            new MouseEventArgs(MouseButtons.Left, 1, x, y, 0) });
+                };
                 Action<string, Card> mouse = delegate(string name, Card c)
                 {
                     Rectangle r = d.BoxOf(c);
-                    typeof(Dashboard).GetMethod("OnMouse" + name, System.Reflection.BindingFlags.NonPublic |
-                        System.Reflection.BindingFlags.Instance).Invoke(d, new object[] {
-                            new MouseEventArgs(MouseButtons.Left, 1, r.X + 4, r.Y + 4, 0) });
+                    mouseAt(name, c, r.X + 4, r.Y + 4);
                 };
-                mouse("Down", apps);
-                mouse("Move", disk);
-                mouse("Up", disk);
-                Check("reorder", "dragging the breakdown swaps both pairs", d.OverviewOrder == "disk,cpu" &&
-                    d.BoxOf(disk).X < d.BoxOf(cpu).X && d.BoxOf(io).X == d.BoxOf(disk).X &&
-                    d.BoxOf(apps).X == d.BoxOf(cpu).X, d.OverviewOrder);
+
+                // Drag net below cpu+cpuapps (bottom half of the pair -> between cpuapps and ram).
+                mouse("Down", net);
+                Rectangle ar = d.BoxOf(apps);
+                mouseAt("Move", apps, ar.X + 10, ar.Bottom - 2);
+                mouseAt("Up", apps, ar.X + 10, ar.Bottom - 2);
+                Check("reorder", "dragging below a card inserts it there with its column intact",
+                    d.OverviewOrder == "cpu,net,ram|disk" &&
+                    d.BoxOf(cpu).X == d.BoxOf(net).X && d.BoxOf(net).X == d.BoxOf(ram).X &&
+                    d.BoxOf(apps).Bottom < d.BoxOf(net).Y && d.BoxOf(net).Bottom < d.BoxOf(ram).Y &&
+                    d.BoxOf(disk).X > d.BoxOf(cpu).X, d.OverviewOrder);
+
+                // Drag ram into empty space below disk+ioapps (bottom of disk's column).
+                mouse("Down", ram);
+                Rectangle ior = d.BoxOf(io);
+                mouseAt("Move", io, ior.X + 10, ior.Bottom + 40);
+                mouseAt("Up", io, ior.X + 10, ior.Bottom + 40);
+                Check("reorder", "dragging below the last card appends to that column",
+                    d.OverviewOrder == "cpu,net|disk,ram" &&
+                    d.BoxOf(io).Bottom < d.BoxOf(ram).Y && d.BoxOf(io).X == d.BoxOf(ram).X, d.OverviewOrder);
+
+                // One column retains the saved order and pairs.
                 d.Width = 400;
                 d.SetCards(list);
-                Check("reorder", "one column retains the saved pairs", d.BoxOf(disk).Bottom < d.BoxOf(io).Y &&
-                    d.BoxOf(io).Bottom < d.BoxOf(cpu).Y && d.BoxOf(cpu).Bottom < d.BoxOf(apps).Y, "");
+                Check("reorder", "one column retains the saved pairs", d.BoxOf(cpu).Bottom < d.BoxOf(apps).Y &&
+                    d.BoxOf(apps).Bottom < d.BoxOf(net).Y && d.BoxOf(net).Bottom < d.BoxOf(disk).Y &&
+                    d.BoxOf(disk).Bottom < d.BoxOf(io).Y && d.BoxOf(io).Bottom < d.BoxOf(ram).Y, "");
+
+                // Reset restores the default order.
+                d.Width = 1600;
                 d.SetOrder("");
-                Check("reorder", "reset restores the default order", d.BoxOf(cpu).Y < d.BoxOf(disk).Y, "");
+                Check("reorder", "reset restores the default order", d.BoxOf(cpu).X < d.BoxOf(disk).X &&
+                    d.BoxOf(disk).X < d.BoxOf(net).X, "");
+
+                // Ghost view and cancel on capture loss.
                 mouse("Down", disk);
                 mouse("Move", apps);
                 int ghostDiff = 0;
@@ -1287,8 +1316,10 @@ static class TrackerTests
                 }
                 Check("reorder", "dragging shows a ghost view and dims the source card", ghostDiff > 0, ghostDiff.ToString());
                 Check("reorder", "losing capture cancels the move", d.OverviewOrder == "", "");
+
+                // Legacy flat swap order stays compatible and tolerates absent hardware.
                 d.SetOrder("disk,missing,cpu");
-                Check("reorder", "saved order tolerates absent hardware", d.BoxOf(io).Bottom < d.BoxOf(cpu).Y, "");
+                Check("reorder", "saved order tolerates absent hardware", d.BoxOf(io).Bottom < d.BoxOf(ram).Y, d.OverviewOrder);
             }
     }
 
