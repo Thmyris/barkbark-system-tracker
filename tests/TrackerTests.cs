@@ -1270,8 +1270,22 @@ static class TrackerTests
                 Check("reorder", "reset restores the default order", d.BoxOf(cpu).Y < d.BoxOf(disk).Y, "");
                 mouse("Down", disk);
                 mouse("Move", apps);
-                d.Capture = false;
-                mouse("Up", apps);
+                int ghostDiff = 0;
+                using (Bitmap dragBmp = new Bitmap(d.Width, Math.Max(1, d.Height)))
+                {
+                    d.DrawToBitmap(dragBmp, new Rectangle(0, 0, dragBmp.Width, dragBmp.Height));
+                    d.Capture = false;
+                    mouse("Up", apps);
+                    using (Bitmap restBmp = new Bitmap(d.Width, Math.Max(1, d.Height)))
+                    {
+                        d.DrawToBitmap(restBmp, new Rectangle(0, 0, restBmp.Width, restBmp.Height));
+                        Rectangle dr = d.BoxOf(disk);
+                        int cx = dr.X + dr.Width / 2, cy = dr.Y + dr.Height / 2;
+                        for (int ox = -20; ox <= 20; ox += 4)
+                            if (dragBmp.GetPixel(cx + ox, cy) != restBmp.GetPixel(cx + ox, cy)) ghostDiff++;
+                    }
+                }
+                Check("reorder", "dragging shows a ghost view and dims the source card", ghostDiff > 0, ghostDiff.ToString());
                 Check("reorder", "losing capture cancels the move", d.OverviewOrder == "", "");
                 d.SetOrder("disk,missing,cpu");
                 Check("reorder", "saved order tolerates absent hardware", d.BoxOf(io).Bottom < d.BoxOf(cpu).Y, "");

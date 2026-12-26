@@ -9,6 +9,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Globalization;
 using System.Windows.Forms;
 
@@ -236,8 +237,62 @@ namespace BarkBarkTracker
         internal event Action<string> OrderChanged;
         string moving, target;
         Rectangle dragThreshold;
+        Point dragStart, dragPos;
+        Bitmap dragGhost;
+        Point dragGhostOffset;
+        Rectangle dragGhostRect;
         bool dragging;
         System.Windows.Forms.Timer scrollTimer;
+
+        Rectangle UnitBounds(string unit)
+        {
+            Rectangle bounds = Rectangle.Empty;
+            for (int i = 0; i < cards.Count && i < boxes.Count; i++)
+                if (Unit(cards[i]) == unit)
+                    bounds = bounds.IsEmpty ? boxes[i] : Rectangle.Union(bounds, boxes[i]);
+            return bounds;
+        }
+
+        void DisposeGhost()
+        {
+            if (dragGhost != null) { dragGhost.Dispose(); dragGhost = null; }
+            dragGhostRect = Rectangle.Empty;
+        }
+
+        void CaptureGhost()
+        {
+            DisposeGhost();
+            Rectangle bounds = UnitBounds(moving);
+            if (bounds.IsEmpty || bounds.Width <= 0 || bounds.Height <= 0) return;
+            Bitmap bmp = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
+            using (Graphics gg = Graphics.FromImage(bmp))
+            {
+                gg.Clear(Color.Transparent);
+                for (int i = 0; i < cards.Count && i < boxes.Count; i++)
+                {
+                    if (Unit(cards[i]) != moving) continue;
+                    Rectangle r = new Rectangle(boxes[i].X - bounds.X, boxes[i].Y - bounds.Y, boxes[i].Width, boxes[i].Height);
+                    Draw(gg, cards[i], r);
+                    using (Pen pen = new Pen(Theme.Accent, Math.Max(1, Z(1))))
+                        gg.DrawRectangle(pen, r.X, r.Y, r.Width - 1, r.Height - 1);
+                }
+            }
+            dragGhost = bmp;
+            dragGhostOffset = new Point(dragStart.X - bounds.X, dragStart.Y - bounds.Y);
+        }
+
+        Rectangle GhostRectAt(Point p)
+        {
+            if (dragGhost == null) return Rectangle.Empty;
+            return new Rectangle(p.X - dragGhostOffset.X, p.Y - dragGhostOffset.Y, dragGhost.Width, dragGhost.Height);
+        }
+
+        void InvalidateGhost(Rectangle r)
+        {
+            if (r.IsEmpty) return;
+            int m = Z(10);
+            Invalidate(Rectangle.Inflate(r, m, m));
+        }
 
         void ScrollWhileDragging(object sender, EventArgs e)
         {
@@ -249,7 +304,8 @@ namespace BarkBarkTracker
             if (step == 0) return;
             Point pos = page.AutoScrollPosition;
             page.AutoScrollPosition = new Point(-pos.X, Math.Max(0, -pos.Y + step));
-            target = HitUnit(PointToClient(MousePosition), false);
+            dragPos = PointToClient(MousePosition);
+            target = HitUnit(dragPos, false);
             Invalidate();
         }
 
@@ -281,6 +337,7 @@ namespace BarkBarkTracker
             if (e.Button != MouseButtons.Left) return;
             moving = HitUnit(e.Location, true);
             if (moving == null) return;
+            dragStart = dragPos = e.Location;
             Size s = SystemInformation.DragSize;
             dragThreshold = new Rectangle(e.X - s.Width / 2, e.Y - s.Height / 2, s.Width, s.Height);
             Capture = true;
@@ -290,11 +347,22 @@ namespace BarkBarkTracker
         {
             if (moving == null) return;
             if (scrollTimer != null) { scrollTimer.Dispose(); scrollTimer = null; }
+            DisposeGhost();
             moving = target = null;
             dragging = false;
             Capture = false;
             Cursor = Cursors.Default;
             Invalidate();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (scrollTimer != null) { scrollTimer.Dispose(); scrollTimer = null; }
+                DisposeGhost();
+            }
+            base.Dispose(disposing);
         }
 
         protected override void OnMouseCaptureChanged(EventArgs e)
@@ -333,16 +401,25 @@ namespace BarkBarkTracker
             base.OnMouseMove(e);
             if (moving != null && (dragging || !dragThreshold.Contains(e.Location)))
             {
+                bool started = false;
                 if (!dragging)
                 {
                     dragging = true;
+                    started = true;
+                    CaptureGhost();
                     scrollTimer = new System.Windows.Forms.Timer { Interval = 40 };
                     scrollTimer.Tick += ScrollWhileDragging;
                     scrollTimer.Start();
                 }
                 SetHover(null);
+                dragPos = e.Location;
                 string next = HitUnit(e.Location, false);
-                if (next != target) Invalidate();
+                if (started || next != target) Invalidate();
+                else
+                {
+                    InvalidateGhost(dragGhostRect);
+                    InvalidateGhost(GhostRectAt(dragPos));
+                }
                 target = next;
                 Cursor = target == null ? Cursors.No : Cursors.SizeAll;
                 return;
@@ -684,14 +761,50 @@ namespace BarkBarkTracker
                 if (boxes[i].IntersectsWith(e.ClipRectangle)) Draw(g, cards[i], boxes[i]);
             DrawHover(g);
             if (dragging)
-                for (int i = 0; i < boxes.Count; i++)
+            {
+                Rectangle movingBounds = UnitBounds(moving);
+                if (!movingBounds.IsEmpty && (dragGhost == null || dragGhost.Size != movingBounds.Size))
+                    CaptureGhost();
+                using (SolidBrush dim = new SolidBrush(Color.FromArgb(165, Theme.Back)))
+                using (SolidBrush dropTint = new SolidBrush(Color.FromArgb(28, Theme.Accent)))
+                using (Pen srcPen = new Pen(Theme.SubText, Math.Max(1, Z(1))) { DashStyle = DashStyle.Dash })
+                using (Pen dstPen = new Pen(Theme.Accent, Z(2)))
                 {
-                    string key = Unit(cards[i]);
-                    if (key != moving && key != target) continue;
-                    Rectangle r = Rectangle.Inflate(boxes[i], -1, -1);
-                    using (Pen pen = new Pen(key == moving ? Theme.SubText : Theme.Text, Z(2)))
-                        g.DrawRectangle(pen, r);
+                    for (int i = 0; i < boxes.Count; i++)
+                    {
+                        string key = Unit(cards[i]);
+                        if (key == moving)
+                        {
+                            g.FillRectangle(dim, boxes[i]);
+                            Rectangle r = Rectangle.Inflate(boxes[i], -1, -1);
+                            g.DrawRectangle(srcPen, r);
+                        }
+                        else if (target != null && key == target)
+                        {
+                            g.FillRectangle(dropTint, boxes[i]);
+                            Rectangle r = Rectangle.Inflate(boxes[i], -1, -1);
+                            g.DrawRectangle(dstPen, r);
+                        }
+                    }
                 }
+                if (dragGhost != null && !movingBounds.IsEmpty)
+                {
+                    Rectangle gr = GhostRectAt(dragPos);
+                    dragGhostRect = gr;
+                    int sx = Z(4), sy = Z(5);
+                    using (SolidBrush shadow = new SolidBrush(Color.FromArgb(120, Color.Black)))
+                        for (int i = 0; i < boxes.Count; i++)
+                            if (Unit(cards[i]) == moving)
+                                g.FillRectangle(shadow, gr.X + (boxes[i].X - movingBounds.X) + sx,
+                                    gr.Y + (boxes[i].Y - movingBounds.Y) + sy, boxes[i].Width, boxes[i].Height);
+                    ColorMatrix cm = new ColorMatrix { Matrix33 = 0.78f };
+                    using (ImageAttributes ia = new ImageAttributes())
+                    {
+                        ia.SetColorMatrix(cm, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
+                        g.DrawImage(dragGhost, gr, 0, 0, dragGhost.Width, dragGhost.Height, GraphicsUnit.Pixel, ia);
+                    }
+                }
+            }
         }
 
         const TextFormatFlags Plain = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;

@@ -6,6 +6,8 @@ app's update box shows as "What's new").
 
 ## Unreleased (since v0.26)
 
+- **Ghost view when dragging Overview cards:** Moving a card now carries a semi-transparent preview under the cursor with a soft shadow, dims the original slot with a dashed outline, and highlights the drop target.
+
 ## v0.26 (2026-12-25)
 
 - **Machine buttons stay visible in crowded headers.** When the window is narrow, zoomed in, or showing a debug build, the header now hides secondary text (build version, debug label, tracking time, admin status, and if needed uptime/title) before squeezing the other PCs out of sight.
